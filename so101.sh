@@ -7,7 +7,10 @@
 #   GPU  : 8 GB budget, enforced in PyTorch (allocator cap) and monitored with NVML
 #
 #   ./so101.sh start            start the web app        -> http://127.0.0.1:8101
-#   ./so101.sh train [preset]   start a training run (smoke | quick | standard | full)
+#   ./so101.sh train [preset]   start a training run (improve | smoke | quick | standard | full)
+#   ./so101.sh pause            save everything (model, optimiser, training data) and pause the run
+#   ./so101.sh continue [run]   continue the paused run (default: the latest one)
+#   ./so101.sh finish           stop training now: final evaluation of the best weights + export
 #   ./so101.sh status           unit status, limits and current run
 #   ./so101.sh logs             follow the app log
 #   ./so101.sh open             open the web UI in the browser
@@ -48,7 +51,17 @@ case "${1:-help}" in
     ;;
   train)
     curl -fsS -X POST "$URL/api/train/start" -H 'Content-Type: application/json' \
-      -d "{\"preset\": \"${2:-standard}\"}"; echo
+      -d "{\"preset\": \"${2:-improve}\"}"; echo
+    ;;
+  pause)
+    curl -fsS -X POST "$URL/api/train/pause"; echo
+    ;;
+  finish)
+    curl -fsS -X POST "$URL/api/train/finish"; echo
+    ;;
+  continue|resume)
+    RUN="${2:-$(curl -fsS "$URL/api/overview" | "$PY" -c 'import json,sys; print((json.load(sys.stdin).get("run") or {}).get("run_id",""))')}"
+    curl -fsS -X POST "$URL/api/train/resume" -H 'Content-Type: application/json' -d "{\"run_id\": \"$RUN\"}"; echo
     ;;
   stop)
     curl -fsS -X POST "$URL/api/train/stop" >/dev/null 2>&1 && sleep 5 || true
@@ -67,6 +80,6 @@ case "${1:-help}" in
     xdg-open "$URL" >/dev/null 2>&1 &
     ;;
   *)
-    sed -n '2,15p' "$0"
+    sed -n '2,17p' "$0"
     ;;
 esac

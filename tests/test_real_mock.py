@@ -13,13 +13,14 @@ from so101_lab.lang.grammar import Tokenizer  # noqa: E402
 from so101_lab.model.runner import PolicyRunner, load_policy  # noqa: E402
 from so101_lab.real.robot import RealBimanualEnv, RealConfig  # noqa: E402
 from so101_lab.sim.env import sample_layout  # noqa: E402
+from so101_lab.sim.objects import BLOB_TYPES  # noqa: E402
 
 
 def main(text="move the left arm to the {obj}", steps=40):
     env = RealBimanualEnv(RealConfig.mock())
     rng = np.random.default_rng(3)
     sim = env.sim.env
-    lay = sample_layout(rng, 4, 4)
+    lay = sample_layout(rng, 4, 4, types=BLOB_TYPES)
     left = [o for o in lay.objects if o.pos[1] > 0.05][0]
     sim.reset(lay, sim.q())
     sim.settle(20)

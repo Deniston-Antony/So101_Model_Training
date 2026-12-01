@@ -12,6 +12,7 @@
   --series-1: #257de0;  /* blue   - left arm / training loss / seen success */
   --series-2: #f47230;  /* orange - right arm / validation / unseen phrasing */
   --series-3: #00b894;  /* aqua   - learner on-policy success */
+  --series-4: #f2a600;  /* yellow - round score (train until better) */
   --series-1-wash: rgba(37, 125, 224, 0.10);
   --good: #0aac23;
   --good-text: #006c10;
@@ -35,6 +36,7 @@
     --series-1: #338ced;
     --series-2: #e76624;
     --series-3: #00a888;
+    --series-4: #d28e05;
     --series-1-wash: rgba(51, 140, 237, 0.10);
     --good-text: #53c556;
     --accent: #338ced;
@@ -55,6 +57,7 @@
   --series-1: #338ced;
   --series-2: #e76624;
   --series-3: #00a888;
+  --series-4: #d28e05;
   --series-1-wash: rgba(51, 140, 237, 0.10);
   --good-text: #53c556;
   --accent: #338ced;
@@ -259,3 +262,12 @@ table.runs td button { font-size: 11px; padding: 2px 8px; }
 .real-clicks i { position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: #e76624; border: 2px solid #fff; }
 button.danger { background: #c62828; color: #fff; border-color: #c62828; font-weight: 700; }
 #real-log { max-height: 220px; overflow: auto; }
+
+/* train-until-better */
+.improve-opts { display: inline-flex; align-items: center; gap: 4px; }
+.improve-opts input { width: 4.2em; }
+.rounds-wrap { margin-top: 12px; }
+.rounds-scroll { max-height: 220px; overflow: auto; }
+#rounds-table td.best { color: var(--good-text); font-weight: 700; }
+#rounds-table tr.is-best td { background: var(--surface-2); }
+.pill.paused .dot { background: var(--warning) !important; }

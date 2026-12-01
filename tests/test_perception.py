@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from so101_lab.real.perception import CameraModel, detect_by_color  # noqa: E402
 from so101_lab.sim.env import HOME_Q, BimanualEnv, Layout  # noqa: E402
 from so101_lab.sim.env import sample_layout  # noqa: E402
+from so101_lab.sim.objects import BLOB_TYPES  # noqa: E402
 
 
 def main(n=25, w=320, h=240, randomize=False):
@@ -20,7 +21,7 @@ def main(n=25, w=320, h=240, randomize=False):
     rng = np.random.default_rng(0)
     errs, yaw_errs, missed, t_det, bias = [], [], 0, [], []
     for k in range(n):
-        lay = sample_layout(rng, 3, 6)
+        lay = sample_layout(rng, 3, 6, types=BLOB_TYPES)
         # one object per colour, as in real-world self-training
         seen, objs = set(), []
         for o in lay.objects:

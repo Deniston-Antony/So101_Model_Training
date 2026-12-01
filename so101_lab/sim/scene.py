@@ -27,20 +27,13 @@ JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_ro
 ARM_BASE_Y = 0.18  # each arm base sits 18 cm left/right of the centre line
 ARM_BASE = {"left": np.array([0.0, ARM_BASE_Y, 0.0]), "right": np.array([0.0, -ARM_BASE_Y, 0.0])}
 
-# Object palette: name -> RGB. Chosen to stay distinguishable at 64 px.
-COLORS = {
-    "red": (0.86, 0.10, 0.09),
-    "green": (0.10, 0.62, 0.18),
-    "blue": (0.10, 0.30, 0.92),
-    "yellow": (0.96, 0.84, 0.08),
-    "purple": (0.55, 0.18, 0.78),
-    "orange": (1.00, 0.48, 0.02),
-}
-SHAPES = ("cube", "ball", "cylinder")
-OBJ_HALF = 0.02  # 4 cm objects
-OBJ_HEIGHT = {"cube": 2 * OBJ_HALF, "ball": 2 * OBJ_HALF, "cylinder": 0.05}
-PARK_Z = -3.0  # unused objects are parked under the floor
-OBJ_DENSITY = 300.0  # kg/m^3: a 4 cm cube weighs ~19 g (light foam/wood)
+# Objects (colours, shapes and everyday objects) are defined in objects.py.
+from .objects import COLORS, FIXED_COLORS, OBJECT_TYPES, TYPES, object_names, part_quat  # noqa: E402
+
+SHAPES = OBJECT_TYPES  # object types ("shape" kept as the attribute name used everywhere)
+OBJ_HEIGHT = {name: 2 * t.half_h for name, t in TYPES.items()}  # height when resting on the table
+N_SLOTS = 6            # objects per scene at most; each slot can become any object type
+PARK_Z = -3.0          # unused slots float (no gravity, no contacts) far below the floor
 
 TABLE_X = (-0.14, 0.50)
 TABLE_Y = (-0.52, 0.52)
@@ -63,10 +56,6 @@ CAMERAS = {
 }
 
 
-def object_names() -> list[str]:
-    return [f"{c}_{s}" for c in COLORS for s in SHAPES]
-
-
 def _xyaxes_lookat(pos, target, up=(0.0, 0.0, 1.0)):
     """MuJoCo camera orientation (xyaxes) for a camera at pos looking at target."""
     pos, target, up = map(lambda v: np.asarray(v, float), (pos, target, up))
@@ -76,6 +65,11 @@ def _xyaxes_lookat(pos, target, up=(0.0, 0.0, 1.0)):
     x /= np.linalg.norm(x)
     y = np.cross(x, fwd)
     return np.concatenate([x, y])
+
+
+_GEOM = {"box": mujoco.mjtGeom.mjGEOM_BOX, "sphere": mujoco.mjtGeom.mjGEOM_SPHERE,
+         "capsule": mujoco.mjtGeom.mjGEOM_CAPSULE, "cylinder": mujoco.mjtGeom.mjGEOM_CYLINDER,
+         "ellipsoid": mujoco.mjtGeom.mjGEOM_ELLIPSOID}
 
 
 def _quat_from_xyaxes(xyaxes):
@@ -114,6 +108,10 @@ def build_spec(randomize_visuals: bool = False, rng: np.random.Generator | None 
     spec.compiler.degree = False
     spec.option.timestep = 0.004
     spec.option.integrator = mujoco.mjtIntegrator.mjINT_IMPLICITFAST
+    # elliptic friction cones + stiff friction (impratio): grasped objects do not creep out of the
+    # fingers (with the default pyramidal cones a 6 cm apple slips out of the gripper while lifting)
+    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+    spec.option.impratio = 10.0
     spec.visual.global_.offwidth = DISPLAY_WH[0]
     spec.visual.global_.offheight = DISPLAY_WH[1]
     spec.visual.quality.shadowsize = 2048
@@ -186,26 +184,32 @@ def build_spec(randomize_visuals: bool = False, rng: np.random.Generator | None 
     for name, (pos, tgt, fovy) in CAMERAS.items():
         wb.add_camera(name=name, pos=pos, quat=_quat_from_xyaxes(_xyaxes_lookat(pos, tgt)), fovy=fovy)
 
-    # ---- objects: free rigid bodies that can be pushed, grasped and stacked ----------
-    # Unused objects rest on a hidden shelf far under the floor.
-    wb.add_geom(name="shelf", type=mujoco.mjtGeom.mjGEOM_BOX, size=[3, 3, 0.05],
-                pos=[0, 0, PARK_Z - 0.05], contype=1, conaffinity=1, group=5)
-    for color, rgb in COLORS.items():
-        spec.add_material(name=f"obj_{color}", rgba=[*rgb, 1.0], specular=0.3, shininess=0.4)
-        for shape in SHAPES:
-            body = wb.add_body(name=f"{color}_{shape}", pos=[0, 0, PARK_Z + 0.05])
-            body.add_freejoint(name=f"{color}_{shape}")
-            kw = dict(material=f"obj_{color}", contype=1, conaffinity=1, group=1, condim=4,
-                      friction=[1.2, 0.01, 0.001], solref=[0.01, 1], solimp=[0.95, 0.99, 0.001, 0.5, 2],
-                      density=OBJ_DENSITY)
-            if shape == "cube":
-                body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[OBJ_HALF] * 3, **kw)
-            elif shape == "ball":  # rolling friction so a nudged ball stops instead of rolling away
-                kb = dict(kw, condim=6, friction=[1.2, 0.02, 0.004])
-                body.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[OBJ_HALF, 0, 0], **kb)
-            else:
-                body.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER,
-                              size=[OBJ_HALF * 0.9, OBJ_HEIGHT["cylinder"] / 2, 0], **kw)
+    # ---- objects: N_SLOTS free bodies; each carries the parts of every object type -------
+    # Per episode the environment switches each slot to one type and colour (see env.set_layout);
+    # all other parts are hidden (group 5) and collide with nothing.
+    for name, rgb in FIXED_COLORS.items():
+        spec.add_material(name=f"objfix_{name}", rgba=[*rgb, 1.0], specular=0.2, shininess=0.3)
+    for k in range(N_SLOTS):
+        spec.add_material(name=f"slot{k}_main", rgba=[0.5, 0.5, 0.5, 1.0], specular=0.3, shininess=0.4)
+        body = wb.add_body(name=f"slot{k}", pos=[2.0 + 0.3 * k, 2.0, PARK_Z])
+        body.add_freejoint(name=f"slot{k}")
+        # inertial frame fixed at the body origin (MuJoCo keeps a body's collision bounding volumes
+        # in that frame, so it must not change at runtime); mass/inertia are set per episode
+        body.explicitinertial = True
+        body.mass = 0.02
+        body.ipos = [0.0, 0.0, 0.0]
+        body.iquat = [1.0, 0.0, 0.0, 0.0]
+        body.inertia = [4e-6, 4e-6, 4e-6]
+        for tname, t in TYPES.items():
+            for i, part in enumerate(t.parts):
+                kw = dict(name=f"slot{k}/{tname}/{i}", type=_GEOM[part.kind], size=list(part.size) + [0] * (3 - len(part.size)),
+                          pos=list(part.pos), quat=list(part_quat(part)),
+                          material=f"slot{k}_main" if part.color == "main" else f"objfix_{part.color}",
+                          contype=1, conaffinity=1, group=5, density=0.0,
+                          condim=6 if t.rolls else 4,
+                          friction=[1.2, 0.02, 0.004] if t.rolls else [1.2, 0.01, 0.001],
+                          solref=[0.01, 1], solimp=[0.95, 0.99, 0.001, 0.5, 2])
+                body.add_geom(**kw)
 
     # ---- markers for the UI: true targets (green) and model predictions ----------------
     marker_rgba = {"target_left": [0.1, 0.9, 0.3, 0.45], "target_right": [0.1, 0.9, 0.3, 0.45],
@@ -266,9 +270,16 @@ class Handles:
         self.pads = {a: (model.geom(f"{a}/pad_fixed").id, model.geom(f"{a}/pad_moving").id) for a in ARMS}
         self.cam = {"global": model.camera("global").id, "display": model.camera("display").id,
                     "left": model.camera("left/wrist").id, "right": model.camera("right/wrist").id}
-        self.obj_qpos = {n: model.joint(n).qposadr[0] for n in object_names()}
-        self.obj_dof = {n: model.joint(n).dofadr[0] for n in object_names()}
-        self.obj_body = {n: model.body(n).id for n in object_names()}
+        self.slot_qpos = [model.joint(f"slot{k}").qposadr[0] for k in range(N_SLOTS)]
+        self.slot_dof = [model.joint(f"slot{k}").dofadr[0] for k in range(N_SLOTS)]
+        self.slot_body = [model.body(f"slot{k}").id for k in range(N_SLOTS)]
+        self.slot_mat = [model.material(f"slot{k}_main").id for k in range(N_SLOTS)]
+        # slot -> type -> (geom ids of the colliding parts, geom ids of all parts)
+        self.slot_geoms = [{tname: (np.array([model.geom(f"slot{k}/{tname}/{i}").id for i, p in enumerate(t.parts)
+                                              if p.collide], int),
+                                    np.array([model.geom(f"slot{k}/{tname}/{i}").id for i in range(len(t.parts))], int))
+                            for tname, t in TYPES.items()} for k in range(N_SLOTS)]
+        self.slot_all_geoms = [np.where(model.geom_bodyid == self.slot_body[k])[0] for k in range(N_SLOTS)]
         self.marker_mocap = {n: model.body(n).mocapid[0]
                              for n in ("target_left", "target_right", "pred_left", "pred_right")}
         lo = {a: model.jnt_range[[model.joint(f"{a}/{j}").id for j in JOINTS], 0] for a in ARMS}

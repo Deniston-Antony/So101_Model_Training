@@ -8,7 +8,7 @@ import numpy as np
 from .lang.grammar import HELDOUT_COMBOS, Tokenizer
 from .lang.tasks import MANIP_GROUPS, MODES, Task, TaskSampler, sample_start_q
 from .sim.env import HOME_Q, SUCCESS_RADIUS, BimanualEnv, sample_layout
-from .sim.expert import CHUNK, Expert, TaskExpert
+from .sim.expert import CHUNK, N_AUX, Expert, TaskExpert
 from .sim.scene import ARMS
 
 MAX_STEPS = 40          # 4 s at 10 Hz
@@ -23,13 +23,14 @@ class EpisodeRecord:
     images: dict = field(default_factory=lambda: {"global": [], "left": [], "right": []})
     q: list = field(default_factory=list)
     chunk: list = field(default_factory=list)      # expert chunk relative to q  (CHUNK, 12)
-    aux_target: list = field(default_factory=list)  # per-arm points (2, 8): p1, p2, yaw feature
+    aux_target: list = field(default_factory=list)  # per arm (2, N_AUX): p1, p2, grasp direction, size
     modes: list = field(default_factory=list)       # per-step, per-arm mode index (2,)
     success: bool = False
     arm_ok: dict = field(default_factory=dict)
     final_dist: dict = field(default_factory=dict)
     contact: bool = False
     policy_driven: bool = False
+    invalid: bool = False
 
     def __len__(self):
         return len(self.q)
@@ -126,23 +127,39 @@ def eval_episode(env: BimanualEnv, suite: str, index: int):
     raise RuntimeError("could not sample an evaluation task")
 
 
-def new_episode(env: BimanualEnv, sampler: TaskSampler, rng: np.random.Generator):
-    """Random layout + start pose + feasible task. Returns (task, q_start)."""
-    for _ in range(50):
-        layout = sample_layout(rng)
+def new_episode(env: BimanualEnv, sampler: TaskSampler, rng: np.random.Generator, group: str | None = None,
+                types: tuple | None = None):
+    """Random layout + start pose + feasible task (of `group` if given). Returns (task, q_start)."""
+    for _ in range(80):
+        layout = sample_layout(rng, types=types)
         q0 = sample_start_q(rng, env.kin)
         env.reset(layout, q0)
         if env.table_contact():
             continue
-        task = sampler.sample(layout, env.q())
+        task = sampler.sample(layout, env.q(), group=group)
         if task is not None:
             return task, env.q()
-    raise RuntimeError("could not sample a feasible task")
+    raise RuntimeError(f"could not sample a feasible task (group {group})")
+
+
+def invalid_scene(env: BimanualEnv, task: Task) -> bool:
+    """An object of the task fell off the table or an upright object was knocked over: the
+    teacher's grasp assumes objects lying the way they were put down, so labels stop being valid."""
+    from .sim.objects import type_of
+    for g in task.goals.values():
+        if g.obj is None:
+            continue
+        t = type_of(g.obj)
+        if env.obj_pos(g.obj)[2] < t.half_h - 0.03:
+            return True
+        if not t.rolls and env.obj_tilt(g.obj) > 0.6:
+            return True
+    return False
 
 
 def run_episode(env: BimanualEnv, task: Task, tokens: np.ndarray, policy=None, beta: float = 1.0,
                 rng: np.random.Generator | None = None, record: bool = True, max_steps: int | None = None,
-                on_step=None, noise: float = 0.0, record_every: int = 1) -> EpisodeRecord:
+                on_step=None, noise: float = 0.0, record_every: int = 1, cut_invalid: bool = False) -> EpisodeRecord:
     """Roll out one episode (physics).
 
     policy: callable(obs, tokens) -> (1, 12) next absolute joint targets, or None for the expert.
@@ -162,10 +179,11 @@ def run_episode(env: BimanualEnv, task: Task, tokens: np.ndarray, policy=None, b
         policy.reset()
     rec.policy_driven = use_policy_episode
     for t in range(max_steps):
-        obs = env.observe() if (record or use_policy_episode) else {"q": env.q()}
+        rec_now = record and t % record_every == 0
+        obs = env.observe() if (rec_now or use_policy_episode) else {"q": env.q()}  # render only when needed
         q = obs["q"]
         label, modes, aux = expert.label(env, q, tcp_start)
-        if record and t % record_every == 0:
+        if rec_now:
             for k in ("global", "left", "right"):
                 rec.images[k].append(obs[k])
             rec.q.append(q)
@@ -182,6 +200,9 @@ def run_episode(env: BimanualEnv, task: Task, tokens: np.ndarray, policy=None, b
         env.step(action)
         if env.table_contact():
             rec.contact = True
+        if cut_invalid and task.manipulation and invalid_scene(env, task):
+            rec.invalid = True
+            break
         if on_step is not None:
             on_step(t, env, task)
         done, _, _ = judge(env, task, tcp_start, obj_start)
@@ -241,7 +262,7 @@ def kinematic_samples(env: BimanualEnv, task: Task, tokens: np.ndarray, rng: np.
         rec.q.append(q_now)
         rec.chunk.append(label - q_now[None, :])
         pts = [goal_tcp(env, task, a, {b: env.tcp(b) for b in ARMS}) for a in ARMS]
-        rec.aux_target.append(np.stack([np.r_[p, p, 0.0, 0.0] for p in pts]).astype(np.float32))
+        rec.aux_target.append(np.stack([np.r_[p, p, np.zeros(N_AUX - 6)] for p in pts]).astype(np.float32))
         rec.modes.append(modes)
     rec.success = True
     return rec

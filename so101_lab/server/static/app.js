@@ -223,7 +223,8 @@ function renderCharts() {
     series: [
       { name: "Goal read-out", short: "Goal", color: "--series-1", points: evals.filter((e) => e.success_seen_goal != null).map((e) => [e.iteration ?? e.train_iteration, e.success_seen_goal]) },
       { name: "End-to-end read-out", short: "E2E", color: "--series-2", points: evals.filter((e) => e.success_seen_chunk != null).map((e) => [e.iteration ?? e.train_iteration, e.success_seen_chunk]) },
-      { name: "Learner on-policy (DAgger rollouts)", short: "On-policy", color: "--series-3", points: rows.filter((r) => r.learner_success != null && r.stage === "dagger").map((r) => [r.iteration, r.learner_success]) },
+      { name: "Learner on-policy (DAgger rollouts)", short: "On-policy", color: "--series-3", points: rows.filter((r) => r.learner_success != null && (r.stage === "dagger" || r.stage === "rounds")).map((r) => [r.iteration, r.learner_success]) },
+      ...(S.run && S.run.rounds && S.run.rounds.length ? [{ name: "Round score (0.7 seen + 0.3 new looks)", short: "Round", color: "--series-4", points: S.run.rounds.map((r) => [r.iteration, r.score]) }] : []),
     ],
     yMin: 0, yMax: 1, yFmt: pct, x0: 0, x1: total || undefined, band, height: 190,
     empty: "The evaluator scores each new checkpoint on 24 fixed episodes with both read-outs…",
@@ -268,10 +269,10 @@ async function refreshMetrics(force) {
 function renderPipeline() {
   const run = S.run;
   const pill = $("run-pill");
-  const stateNames = { running: "running", starting: "starting", done: "complete", failed: "failed", stopped: "stopped", interrupted: "interrupted" };
+  const stateNames = { running: "running", starting: "starting", done: "complete", failed: "failed", stopped: "stopped", interrupted: "interrupted", paused: "paused" };
   const dot = el("span", { class: "dot" });
   const st = run ? run.state : null;
-  dot.style.background = st === "running" || st === "starting" ? "var(--accent)" : st === "done" ? "var(--good)" : st === "failed" ? "var(--critical)" : "var(--axis)";
+  dot.style.background = st === "running" || st === "starting" ? "var(--accent)" : st === "done" ? "var(--good)" : st === "failed" ? "var(--critical)" : st === "paused" ? "var(--warning)" : "var(--axis)";
   pill.replaceChildren(dot, document.createTextNode(run ? `${run.run_id} · ${stateNames[st] || st}` : "no run yet"));
 
   const stepper = $("stepper");
@@ -289,41 +290,85 @@ function renderPipeline() {
   const p = run ? run.progress || 0 : 0;
   $("overall-fill").style.width = (p * 100).toFixed(1) + "%";
   $("overall-pct").textContent = (p * 100).toFixed(1) + "%";
-  const eta = run && (st === "running") && run.eta_s != null ? `ETA ${fmtDur(run.eta_s)}` : run && st === "done" ? `finished in ${fmtDur(run.active_seconds)}` : "";
+  const cont = run && run.continuous;
+  const eta = run && st === "paused" ? "paused – press Continue to resume" :
+    run && (st === "running") && run.eta_s != null ? (cont && run.stage === "rounds" ? `round ends in ${fmtDur(run.eta_s)}` : `ETA ${fmtDur(run.eta_s)}`) :
+    run && st === "done" ? `finished in ${fmtDur(run.active_seconds)}` : "";
   $("overall-eta").textContent = eta;
   $("status-msg").textContent = run ? (run.message || "") : "Choose a preset and press Start training. The pipeline then runs on its own until the model is trained, evaluated and exported.";
 
   const latest = (run && run.latest) || {};
   const ev = run && run.eval;
   const data = (run && run.data) || {};
-  const tiles = [
+  const best = (run && run.best) || null;
+  const rnd = (run && run.round) || null;
+  const tiles = cont ? [
+    ["Best round score", best ? fmtPct(best.score, 1) : "–", best ? `round ${best.round} · target ${fmtPct(run.target)}` : `target ${fmtPct(run.target)}`],
+    ["Current round", rnd ? `${rnd.index}` : "–", rnd ? `${fmtPct(rnd.progress || 0)} · ${rnd.mode}` : ""],
+    ["Quick check · goal / e2e", ev && ev.success_seen_goal != null ? `${fmtPct(ev.success_seen_goal)} / ${fmtPct(ev.success_seen_chunk)}` : "–", ev ? `${ev.episodes} fixed episodes @ it ${fmtCompact(ev.iteration)}` : "every new checkpoint"],
+    ["Iteration", run ? fmtCompact(run.iteration || 0) : "–", latest.lr ? `lr ${latest.lr.toExponential(1)}` : ""],
+    ["Training speed", latest.it_per_s ? `${latest.it_per_s.toFixed(1)} it/s` : "–", data.incoming_steps_per_s ? `${fmtCompact(data.incoming_steps_per_s)} new samples/s` : ""],
+    ["Training time", run ? fmtDur(run.active_seconds) : "–", run && run.max_hours ? `limit ${run.max_hours} h${run.pauses ? ` · paused ${run.pauses}×` : ""}` : ""],
+  ] : [
     ["Success · goal read-out", ev && ev.success_seen_goal != null ? fmtPct(ev.success_seen_goal) : "–", ev ? `checkpoint @ it ${fmtCompact(ev.iteration)}` : "evaluated every new checkpoint"],
     ["Success · end-to-end", ev && ev.success_seen_chunk != null ? fmtPct(ev.success_seen_chunk) : "–", ev ? `${ev.episodes} fixed episodes` : "joint chunks executed directly"],
     ["On-policy success", data.learner_success != null ? fmtPct(data.learner_success) : "–", "learner (goal read-out) during DAgger"],
     ["Iteration", run ? `${fmtCompact(run.iteration || 0)} / ${fmtCompact(run.total_iters || 0)}` : "–", latest.lr ? `lr ${latest.lr.toExponential(1)}` : ""],
     ["Training speed", latest.it_per_s ? `${latest.it_per_s.toFixed(1)} it/s` : "–", latest.samples_per_s ? `${fmtCompact(latest.samples_per_s)} samples/s` : ""],
-    ["Elapsed", run ? fmtDur(run.active_seconds) : "–", run && run.resumed ? "resumed run" : ""],
+    ["Elapsed", run ? fmtDur(run.active_seconds) : "–", run && run.resumed ? `resumed run${run.pauses ? ` · paused ${run.pauses}×` : ""}` : ""],
   ];
   $("kpis").replaceChildren(...tiles.map(([l, v, h]) => el("div", { class: "tile" }, el("div", { class: "label", text: l }), el("div", { class: "value", text: v }), el("div", { class: "hint", text: h }))));
 
   const busy = S.training;
+  const finishing = run && (run.stage === "final_eval" || run.stage === "export");
   $("start-btn").disabled = busy;
-  $("stop-btn").disabled = !busy;
-  const canResume = run && ["interrupted", "stopped", "failed"].includes(st) && !busy;
-  $("resume-btn").hidden = !canResume;
+  $("pause-btn").disabled = !busy;
+  $("finish-btn").disabled = !busy || finishing;
+  const canResume = run && ["interrupted", "stopped", "failed", "paused"].includes(st) && !busy;
+  $("continue-btn").hidden = !canResume;
+  $("continue-btn").textContent = st === "paused" ? `Continue ${run.run_id}` : `Resume ${run ? run.run_id : ""}`;
+  renderRounds();
+}
+
+function renderRounds() {
+  const run = S.run;
+  const rounds = (run && run.rounds) || [];
+  $("rounds-wrap").hidden = !(run && run.continuous);
+  if (!run || !run.continuous) return;
+  const best = run.best || {};
+  const t = $("rounds-table");
+  const head = el("tr", {}, ...["Round", "Iteration", "Score", "Seen", "New looks", "Goal read-out", "End-to-end", "Training time"].map((h, i) => el("th", { class: i ? "num" : "", text: h })));
+  const body = el("tbody");
+  for (const r of rounds.slice().reverse()) {
+    const isBest = r.round === best.round;
+    body.append(el("tr", { class: isBest ? "is-best" : "" },
+      el("td", { text: `${r.round}${isBest ? "  ★ best" : ""}` }), el("td", { class: "num", text: fmtCompact(r.iteration) }),
+      el("td", { class: "num" + (isBest ? " best" : ""), text: fmtPct(r.score, 1) }), el("td", { class: "num", text: fmtPct(r.seen) }),
+      el("td", { class: "num", text: fmtPct(r.new_looks) }), el("td", { class: "num", text: fmtPct(r.goal) }),
+      el("td", { class: "num", text: fmtPct(r.chunk) }), el("td", { class: "num", text: r.hours != null ? `${r.hours} h` : "–" })));
+  }
+  if (!rounds.length) body.append(el("tr", {}, el("td", { colspan: "8", class: "muted", text: "The first round is scored after ~15k training iterations." })));
+  t.replaceChildren(el("thead", {}, head), body);
 }
 
 function renderPresets() {
   const sel = $("preset");
   if (sel.options.length) return;
-  const desc = { smoke: "plumbing test (~2 min)", quick: "short run (~10 min)", standard: "recommended (~1 h)", full: "longest (~2 h)", finetune: "fine-tune the exported model on all phrasings + objects (~20 min)" };
+  const desc = { smoke: "plumbing test (~2 min)", quick: "short run (~10 min)", standard: "fixed length (~1.5 h)", full: "fixed length (~3 h)", finetune: "fine-tune the exported model on all phrasings + objects (~20 min)", improve: "train until better (recommended; pause any time)", real_finetune: "fine-tune on recorded real-robot data" };
   for (const [k, v] of Object.entries(S.presets)) {
     const o = el("option", { value: k, text: `${k} – ${desc[k] || ""}` });
-    if (k === "standard") o.selected = true;
+    if (k === "improve") o.selected = true;
     sel.append(o);
   }
   const upd = () => {
     const p = S.presets[sel.value];
+    $("improve-opts").hidden = !(p && p.continuous);
+    if (p && p.continuous) {
+      $("target-pct").value = Math.round((p.target || 0.9) * 100);
+      $("max-hours").value = p.max_hours || 12;
+      $("preset-desc").textContent = `Keeps training in rounds of ${fmtNum(p.round_iters)} iterations, scoring every round on fixed scenes (realistic objects included). The best round is kept and replaces the model in models/ as soon as it is better. Stops at the target score, after ${p.patience} rounds without improvement or at the time limit – or press Finish now. Save & pause stores everything (model, optimiser, training data); Continue resumes from exactly that point. Starts from the deployed model when it is compatible.`;
+      return;
+    }
     $("preset-desc").textContent = p ? `${fmtNum(p.warmup_steps)} expert warm-up steps · ${fmtNum(p.bc_iters)} behaviour-cloning + ${fmtNum(p.dagger_iters)} DAgger iterations (batch ${p.batch}) · ${p.workers} simulation workers · ${p.buffer_gb} GB GPU replay buffer` : "";
   };
   sel.addEventListener("change", upd);
@@ -546,12 +591,14 @@ function renderSuggestions(objs) {
   const leftObj = objs.filter((o) => o.y > 0.05).map((o) => `${o.color} ${o.shape}`);
   const rightObj = objs.filter((o) => o.y < -0.05).map((o) => `${o.color} ${o.shape}`);
   const s = [];
-  const cube = objs.find((o) => o.shape === "cube");
-  const notBall = objs.filter((o) => o.shape !== "ball").map((o) => `${o.color} ${o.shape}`);
+  const nm = (o) => `${o.color} ${o.shape}`;
+  const pushable = objs.filter((o) => o.pushable ?? o.shape !== "ball");
+  const base = objs.find((o) => o.base ?? o.shape === "cube");
+  const top = base && objs.find((o) => (o.stackable ?? o.shape !== "ball") && o !== base);
   if (leftObj[0]) s.push(`pick up the ${leftObj[0]}`);
   if (rightObj[0]) s.push(`put the ${rightObj[0]} in the far right corner`);
-  if (notBall[0]) s.push(`push the ${notBall[0]} to the left`);
-  if (cube && notBall.find((n) => n !== `${cube.color} cube`)) s.push(`stack the ${notBall.find((n) => n !== `${cube.color} cube`)} on the ${cube.color} cube`);
+  if (pushable[0]) s.push(`push the ${nm(pushable[0])} to the left`);
+  if (base && top) s.push(`stack the ${nm(top)} on the ${nm(base)}`);
   if (leftObj[0]) s.push(`hand the ${leftObj[0]} to the right arm`);
   if (leftObj[1] && rightObj[1]) s.push(`left arm grab the ${leftObj[1]} and right arm grab the ${rightObj[1]}`);
   if (leftObj[0]) s.push(`move the left arm to the ${leftObj[0]}`);
@@ -638,10 +685,11 @@ function renderRuns() {
   const tb = $("runs-body");
   tb.replaceChildren(...S.runs.slice(0, 12).map((r) => {
     const td = el("td");
-    if (["interrupted", "stopped", "failed"].includes(r.state) && !S.training)
-      td.append(el("button", { text: "Resume", onclick: () => api("/api/train/resume", { run_id: r.id }).catch((e) => alert(e.message)) }));
+    if (["interrupted", "stopped", "failed", "paused"].includes(r.state) && !S.training)
+      td.append(el("button", { text: r.state === "paused" ? "Continue" : "Resume", onclick: () => api("/api/train/resume", { run_id: r.id }).catch((e) => alert(e.message)) }));
+    const succ = r.success != null ? fmtPct(r.success, 1) : r.best_score != null ? `${fmtPct(r.best_score, 1)} (best round)` : "–";
     return el("tr", {}, el("td", { class: "mono", text: r.id }), el("td", { text: r.preset || "" }), el("td", { text: r.state || "" }),
-      el("td", { class: "num", text: fmtPct(r.progress) }), el("td", { class: "num", text: r.success != null ? fmtPct(r.success, 1) : "–" }), td);
+      el("td", { class: "num", text: fmtPct(r.progress) }), el("td", { class: "num", text: succ }), td);
   }));
 }
 async function refreshLog() {
@@ -688,15 +736,27 @@ function connect() {
 function init() {
   $("start-btn").addEventListener("click", async () => {
     const preset = $("preset").value;
-    if (!confirm(`Start a new "${preset}" training run? It runs on its own until the model is trained, evaluated and exported.`)) return;
-    try { await api("/api/train/start", { preset }); S.sourcePinned = false; setSource("train", false); } catch (e) { alert(e.message); }
+    const p = S.presets[preset] || {};
+    const body = { preset };
+    let what = "It runs on its own until the model is trained, evaluated and exported.";
+    if (p.continuous) {
+      body.target = Math.min(1, Math.max(0.1, Number($("target-pct").value) / 100));
+      body.max_hours = Math.max(0.5, Number($("max-hours").value));
+      what = `It keeps training until a round scores ${Math.round(body.target * 100)}% or after ${body.max_hours} h of training. You can Save & pause and Continue at any time.`;
+    }
+    if (!confirm(`Start a new "${preset}" training run? ${what}`)) return;
+    try { await api("/api/train/start", body); S.sourcePinned = false; setSource("train", false); } catch (e) { alert(e.message); }
   });
-  $("stop-btn").addEventListener("click", async () => {
-    if (!confirm("Stop training? A checkpoint is saved and the run can be resumed later.")) return;
-    try { await api("/api/train/stop", {}); } catch (e) { alert(e.message); }
+  $("pause-btn").addEventListener("click", async () => {
+    if (!confirm("Save and pause training?\n\nThe current model is saved (you can try it in the test console), together with the optimiser state and all training data, so Continue resumes from exactly this point. Saving takes up to a minute.")) return;
+    try { await api("/api/train/pause", {}); $("status-msg").textContent = "saving and pausing…"; } catch (e) { alert(e.message); }
   });
-  $("resume-btn").addEventListener("click", async () => {
+  $("continue-btn").addEventListener("click", async () => {
     try { await api("/api/train/resume", { run_id: S.run.run_id }); } catch (e) { alert(e.message); }
+  });
+  $("finish-btn").addEventListener("click", async () => {
+    if (!confirm("Finish now? Training stops, the best weights get the full final evaluation and are exported (and promoted to models/ if better).")) return;
+    try { await api("/api/train/finish", {}); } catch (e) { alert(e.message); }
   });
   $("src-train").addEventListener("click", () => setSource("train", true));
   $("src-test").addEventListener("click", () => setSource("test", true));

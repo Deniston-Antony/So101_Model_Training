@@ -14,8 +14,11 @@ from .policy import PolicyConfig, TinyVLA
 
 Q_CENTER = np.concatenate([HOME_Q, HOME_Q]).astype(np.float32)
 Q_SCALE = np.array([0.8, 0.8, 0.8, 0.8, 0.5, 0.5] * 2, dtype=np.float32)
-AUX_CENTER = np.array([0.22, 0.0, 0.07, 0.22, 0.0, 0.07, 0.0, 0.0], dtype=np.float32)
-AUX_SCALE = np.array([0.12, 0.25, 0.05, 0.12, 0.25, 0.05, 0.7, 0.7], dtype=np.float32)
+# per-arm aux targets (sim/expert.py): p1 (3), p2 (3), grasp-direction features (4), half width, half height
+AUX_CENTER = np.array([0.22, 0.0, 0.07, 0.22, 0.0, 0.07, 0.0, 0.0, 0.0, 0.0, 0.025, 0.02], dtype=np.float32)
+AUX_SCALE = np.array([0.12, 0.25, 0.05, 0.12, 0.25, 0.05, 0.7, 0.7, 0.7, 0.7, 0.02, 0.015], dtype=np.float32)
+V8_AUX_CENTER = np.array([0.22, 0.0, 0.07, 0.22, 0.0, 0.07, 0.0, 0.0], dtype=np.float32)  # cube-world checkpoints
+V8_AUX_SCALE = np.array([0.12, 0.25, 0.05, 0.12, 0.25, 0.05, 0.7, 0.7], dtype=np.float32)
 OLD_AUX_CENTER = np.array([0.22, 0.0, 0.09], dtype=np.float32)   # reach-only checkpoints
 OLD_AUX_SCALE = np.array([0.12, 0.25, 0.04], dtype=np.float32)
 
@@ -129,6 +132,7 @@ class PolicyRunner:
         self._squeeze: dict = {}
         self._prev_grip: dict = {}
         self._latched: dict = {}
+        self._grasp_off: dict = {}
         self._hold_q: dict = {}
 
     def reset(self):
@@ -139,6 +143,7 @@ class PolicyRunner:
         self._squeeze = {}
         self._prev_grip = {}
         self._latched = {}
+        self._grasp_off = {}
         self._hold_q = {}
 
     def _goal_action(self, obs: dict, res: dict) -> np.ndarray:
@@ -173,28 +178,38 @@ class PolicyRunner:
                 prev = self._tgt.get(arm)
                 p = p if prev is None or len(prev) != 3 else self.smooth * prev + (1 - self.smooth) * p
                 self._tgt[arm] = p
-                qg, err, _ = self.kin.solve(arm, p, q[s])
+                qg, err, _ = self.kin.solve(arm, p, q[s], roll=0.0)
                 if qg is None:
                     continue
                 goal = qg.copy()
                 goal[4], goal[5] = 0.0, GRIPPER_OPEN
             else:                  # pick / place / push with the predicted object + destination
+                from ..sim.objects import decode_grasp_yaw
+                from ..sim.skills import EMPTY_GRIP
                 prev = self._tgt.get(arm)
                 pts = aux[:6] if prev is None or len(prev) != 6 else self.smooth * prev + (1 - self.smooth) * aux[:6]
                 self._tgt[arm] = pts
-                yf = aux[6:8]
-                round_obj = np.hypot(*yf) < 0.5
-                yaw = float(np.arctan2(yf[0], yf[1]) / 4) if not round_obj else 0.0
-                # holding = the jaw stopped part-way while squeezing (no object would let it close fully);
-                # latched until the jaw is opened on purpose or closes on nothing
+                sym, psi = decode_grasp_yaw(aux[6:10])
+                half_w = float(np.clip(aux[10], 0.006, 0.06))
+                half_h = float(np.clip(aux[11], 0.006, 0.045))
+                # holding = the jaw stopped part-way while squeezing (with nothing between the fingers it
+                # closes past EMPTY_GRIP); latched until the jaw is opened on purpose or closes on nothing
                 squeezing = self._squeeze.get(arm, False)
-                if squeezing and 0.05 < grip < 1.0 and abs(grip - prev_grip) < 0.03:
+                if squeezing and EMPTY_GRIP < grip < 1.0 and abs(grip - prev_grip) < 0.03:
+                    if not self._latched.get(arm):
+                        self._grasp_off[arm] = self._tcp(arm, q[s]) - pts[:3]  # where the object sits in the hand
                     self._latched[arm] = True
-                if not squeezing or grip <= 0.05 or grip >= 1.0:
+                if not squeezing or grip <= EMPTY_GRIP or grip >= 1.0:
                     self._latched[arm] = False
+                    self._grasp_off.pop(arm, None)
                 held = self._latched.get(arm, False)
-                st = ArmState(q[s], self._tcp(arm, q[s]), held)
-                tg = SkillTarget(("pick", "place", "push")[mode - 3], pts[:3], yaw, pts[3:6], round_obj)
+                tcp = self._tcp(arm, q[s])
+                obj = pts[:3]
+                if held and arm in self._grasp_off:
+                    obj = tcp - self._grasp_off[arm]  # carried: the object moves with the hand (proprioception)
+                st = ArmState(q[s], tcp, held)
+                tg = SkillTarget(("pick", "place", "push")[mode - 3], obj, psi, pts[3:6], sym == 0,
+                                 sym=sym, half_w=half_w, half_h=half_h)
                 goal = self._skills.goal(arm, st, tg)
                 self._squeeze[arm] = goal[5] < 0.0
             out[s] = _arm_step(q[s], goal)
@@ -215,8 +230,11 @@ class PolicyRunner:
         mode_prob = torch.softmax(out["mode"][0].float(), -1).cpu().numpy()
         if aux.shape[-1] == 3:  # reach-only checkpoint (before manipulation): old normalisation
             p = aux * OLD_AUX_SCALE + OLD_AUX_CENTER
-            aux = np.concatenate([p, p, np.zeros((2, 2), np.float32)], -1)
+            aux = np.concatenate([p, p, np.zeros((2, 4), np.float32), np.full((2, 2), 0.02, np.float32)], -1)
             mode_prob = np.concatenate([mode_prob, np.zeros((2, 3), np.float32)], -1)
+        elif aux.shape[-1] == 8:  # cube-world manipulation checkpoint: 4-fold yaw only, 4 cm objects
+            a8 = aux * V8_AUX_SCALE + V8_AUX_CENTER
+            aux = np.concatenate([a8, np.zeros((2, 2), np.float32), np.full((2, 2), 0.02, np.float32)], -1)
         else:
             aux = aux * AUX_SCALE + AUX_CENTER
         res = {"chunk": obs["q"][None, :] + rel, "aux": aux, "mode_prob": mode_prob}

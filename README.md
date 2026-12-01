@@ -5,11 +5,14 @@ Two simulated **SO-101** robot arms learn to follow **typed instructions** such 
 > *"move the left arm to the red cube and the right arm to the far right corner"*
 > *"pick up the red cube and put it in the far left corner"* · *"stack the green cylinder on the blue cube"*
 > *"push the yellow block to the left"* · *"hand the orange ball to the right arm"* · *"both arms go home"*
+> *"put the banana in the far left corner"* · *"pick up the green apple"* · *"stack the red lego on the blue sponge"*
 
 using **three cameras**: one on each wrist and one global camera that sees both arms.
-The learned policy, **TinyVLA**, has about 0.67 M parameters (**1.3 MB** as fp16) and runs
-in real time on a CPU. Everything (data generation, training, evaluation, export, live
-progress, simulation view and an interactive test console) runs locally from one website.
+The objects are simple shapes **and realistic everyday objects** (apple, lemon, banana, marker,
+bottle, paper cup, sponge, toy brick) at real-world sizes. The learned policy, **TinyVLA**, has
+about 1.7 M parameters (**3.4 MB** as fp16) and runs in real time on a CPU. Everything (data
+generation, training, evaluation, export, live progress, simulation view and an interactive test
+console) runs locally from one website.
 
 ```
 ./so101.sh start        # web app on http://127.0.0.1:8101 (inside the resource-limited unit)
@@ -17,8 +20,10 @@ progress, simulation view and an interactive test console) runs locally from one
 ```
 
 Once started, the pipeline runs on its own until the model is trained, evaluated and
-exported (`models/so101_tinyvla.safetensors`). If the app is restarted mid-run, the
-run resumes automatically from its last checkpoint.
+exported (`models/so101_tinyvla.safetensors`). The recommended preset, **`improve`**, keeps
+training in rounds until the model reaches a target success rate (§7c). **Save & pause** stores
+everything (model, optimiser, training data) and **Continue** resumes from exactly that point. If
+the app is restarted mid-run, the run resumes automatically from its last checkpoint.
 
 ---
 
@@ -190,9 +195,12 @@ about 6 ms per step, so one CPU thread handles the 10 Hz loop.
 
 ## 7. Using the web UI
 
-* **Training pipeline:** choose a preset (`smoke` ≈ 2 min plumbing test, `quick` ≈ 10
-  min, `standard` ≈ 1 h, `full` ≈ 2 h), then Start, Stop, or Resume. It shows the stage
-  stepper, ETA and KPI tiles.
+* **Training pipeline:** choose a preset (`improve` = train until better, recommended;
+  `smoke` ≈ 2 min plumbing test, `quick` ≈ 10 min, `standard` ≈ 1.5 h, `full` ≈ 3 h), then
+  **Start training**. While it runs: **Save & pause** (saves everything, frees the computer),
+  **Continue** (resumes exactly where it paused), **Finish now** (stops training, final
+  evaluation of the best weights, export). It shows the stage stepper, ETA, KPI tiles and, for
+  `improve`, the table of round scores.
 * **Simulation (MuJoCo, live):** the rendered scene, the three policy cameras with each
   arm's attention (blue = left arm, orange = right arm), the instruction with per-word
   attention bars, each arm's intent probabilities, and the expected (green) and predicted
@@ -269,13 +277,66 @@ unchanged.
 6. Test with *Run on robot* (tick "I am watching"), then start self-training. Finally, train with
    the `real_finetune` preset.
 
+## 7c. Realistic objects and "train until better" (Save & pause / Continue)
+
+**Everyday objects** (`so101_lab/sim/objects.py`). Next to the 4 cm cube, ball and cylinder, the
+table now holds realistic objects at real sizes that fit the SO-101 gripper (it opens ~9 cm):
+
+| Object | Size | Colours | Grasp | Can be pushed / stacked |
+|---|---|---|---|---|
+| apple | 6.2 × 5.6 cm, 73 g | red, green, yellow | any direction | – |
+| lemon | 6.8 × 5.1 cm, lying | yellow, green | across the narrow side | – |
+| banana | 18 cm curved, lying | yellow, green | across the middle | – |
+| marker | 12 × 1.8 cm, cap in colour | all six | across the shaft | – |
+| bottle | 7.6 cm tall, Ø 4.6 cm | all six | any direction | – |
+| paper cup | 7 cm tall, Ø 5.8 cm, hollow | all six | any direction | – |
+| sponge | 9 × 6 × 3.2 cm | all six | across the 6 cm side | pushed; things stack on it |
+| toy brick | 6.4 × 3.2 × 1.9 cm (2×4 studs) | all six | across the 3.2 cm side | pushed; stacks on a cube/sponge |
+
+They are built from MuJoCo primitives. The scene has 6 object *slots* that switch type, colour and
+mass per episode, so adding objects costs no simulation speed. The skills read each object's
+half width (across the closing direction) and half height, and close across the narrow side of
+elongated objects. The network predicts these too: per arm, 12 numbers (object point, destination,
+grasp direction for 2-fold and 4-fold symmetric objects, half width, half height). Grasps use
+elliptic friction cones, without which a 6 cm apple slips out of the fingers. The scripted teacher
+solves **94 %** of manipulation tasks with these objects (pick 95 %, place 90 %, stack 97 %,
+push 97 %, hand-over 87 %, two-arm pick 95 %). Held-out colour+object pairs for the
+generalisation test: purple cylinder, orange cube, green apple, blue cup.
+
+**Faster data.** Inverse kinematics is now closed-form (24× faster, exact for any wrist roll), the
+three cameras render into one framebuffer with a single read-back, and only recorded steps are
+rendered. A worker makes ~3× more physics steps per second than before. Reaching and manipulation
+are balanced by *samples* (30 % reaching): before, manipulation episodes (~100 samples each)
+crowded reaching (8 samples per scene) out of the replay buffer, and reaching success fell from
+99 % to ~45 %.
+
+**`improve` preset - train until better.**
+1. Collect demonstrations, then train in **rounds** of 15,000 iterations (the first 2 rounds on
+   teacher demos, later rounds add DAgger). The learning rate restarts each round with a lower peak.
+2. After each round, its weights are scored on fixed scenes with both read-outs
+   (48 seen + 24 *new looks* episodes each). Score = 0.7 × seen + 0.3 × new looks.
+3. A better round is saved to `runs/<run>/best/` and **promoted to `models/`** when it beats the
+   deployed model. A model with more skills replaces one with fewer only once its score is ≥ 50 %.
+4. It stops at the **target** score (default 90 %), after 6 rounds without improvement, at the
+   **time limit** (default 12 h of training), or when you press **Finish now**. Then the best round
+   gets the full final evaluation and export.
+5. A new `improve` run continues from the best compatible model trained so far.
+
+**Save & pause / Continue** (every preset). *Save & pause* writes `control.json`; the pipeline
+then saves the weights, the optimiser, the round state, **the whole GPU replay buffer**
+(`runs/<run>/replay/`, up to 4 GB) and a ready-to-use copy of the current model
+(`runs/<run>/paused/`, listed in the test console as "Paused model of run …"). Then it stops and
+frees the GPU and CPU. *Continue* reloads all of it and goes on at exactly the same iteration and
+round, with no new warm-up. Stopping the app or the computer (SIGTERM) does the same.
+
 ## 8. Files
 
 ```
 so101.sh                      launcher (systemd unit with the resource limits)
 so101_lab/assets/so101/       SO-101 MJCF + STL meshes (TheRobotStudio, Apache-2.0)
-so101_lab/sim/scene.py        two-arm scene, cameras, objects, markers (MjSpec)
-so101_lab/sim/kinematics.py   IK (analytic pan + pitch-constrained Newton, binary pitch search)
+so101_lab/sim/scene.py        two-arm scene, cameras, object slots, markers (MjSpec)
+so101_lab/sim/objects.py      object catalogue: shapes + everyday objects (sizes, grasp symmetry, colours)
+so101_lab/sim/kinematics.py   closed-form IK (pan + 2-link planar solve over a 1-degree pitch grid, any roll)
 so101_lab/sim/env.py          environment: 10 Hz control, rendering, contacts
 so101_lab/sim/expert.py       scripted teacher (state feedback, action chunks; TaskExpert for all tasks)
 so101_lab/sim/skills.py       pick / place / stack / push / hand-over controller (teacher + goal read-out)
@@ -289,12 +350,17 @@ so101_lab/model/policy.py     TinyVLA            model/runner.py  inference, rea
 so101_lab/train/pipeline.py   autonomous pipeline  train/workers.py  sim workers + evaluator
 so101_lab/server/             FastAPI app, test session, static UI (no external JS)
 so101_lab/viewer.py           native MuJoCo viewer bridge
-runs/<run>/                   status, metrics, evals, log, checkpoints, live frames, results
+runs/<run>/                   status, metrics, evals, rounds, log, checkpoints, live frames, results
+runs/<run>/best/  paused/     best round so far ("improve") / the model saved by Save & pause
+runs/<run>/replay/            the saved GPU replay buffer while a run is paused (deleted on Continue)
 models/                       exported best model (fp16 safetensors + model card, fp32 .pt)
 ```
 
 Command line without the UI:
-`MUJOCO_GL=egl .venv/bin/python -m so101_lab.train.pipeline --run-dir runs/my_run --preset quick`
+`MUJOCO_GL=egl .venv/bin/python -m so101_lab.train.pipeline --run-dir runs/my_run --preset improve --set target=0.9 max_hours=12`
+(pause: `echo '{"action": "pause"}' > runs/my_run/control.json`; continue: add `--resume`).
+Through the running app: `./so101.sh train improve`, `curl -X POST localhost:8101/api/train/pause`,
+`curl -X POST localhost:8101/api/train/resume -d '{"run_id": "..."}'`, `.../api/train/finish`.
 
 ## 9. Credits
 

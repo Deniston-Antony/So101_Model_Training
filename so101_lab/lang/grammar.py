@@ -26,10 +26,18 @@ COLOR_WORDS = {
     "purple": ["purple", "violet"],
     "orange": ["orange"],
 }
-SHAPE_WORDS = {
-    "cube": ["cube", "block", "box", "brick"],
+SHAPE_WORDS = {  # object type -> nouns (see sim/objects.py)
+    "cube": ["cube", "block", "box"],
     "ball": ["ball", "sphere", "orb", "marble"],
     "cylinder": ["cylinder", "can", "tube", "drum", "pillar"],
+    "apple": ["apple"],
+    "lemon": ["lemon"],
+    "banana": ["banana"],
+    "marker": ["marker", "pen", "felt pen"],
+    "bottle": ["bottle", "water bottle"],
+    "cup": ["cup", "paper cup"],
+    "sponge": ["sponge"],
+    "lego": ["lego", "lego brick", "toy brick", "brick"],
 }
 GENERIC_OBJECT = ["one", "object", "thing", "item", "piece"]
 
@@ -89,7 +97,7 @@ GIVE_VERBS = ["hand", "pass", "give", "transfer"]
 DEST_LOC_PREP = ["in the", "to the", "into the", "on the", "over to the"]
 
 # Colour/shape combinations never used as targets during training (generalisation test).
-HELDOUT_COMBOS = {"purple_cylinder", "orange_cube"}
+HELDOUT_COMBOS = {"purple_cylinder", "orange_cube", "green_apple", "blue_cup"}
 
 # --------------------------------------------------------------------------- templates
 # {arm} arm phrase, {obj} object phrase, {rel} relation, {loc} location, {vt}/{vi} verbs, {p} prep.

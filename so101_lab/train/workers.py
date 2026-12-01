@@ -56,13 +56,34 @@ def prepare_eval_appearance(env, suite: str, index: int) -> None:
 
 
 # ----------------------------------------------------------------------------- data worker
+def _pick_group(rng, groups: tuple) -> str:
+    from ..lang.tasks import GROUP_WEIGHTS
+    w = np.array([GROUP_WEIGHTS[g] for g in groups], float)
+    return groups[int(rng.choice(len(groups), p=w / w.sum()))]
+
+
+def run_eval_job(env, runner, job, rng, tok, policy_wrapper=None, on_step=None) -> dict:
+    """One evaluation episode: job = (suite, index, control[, tag])."""
+    from ..rollout import eval_episode, run_episode
+    suite, index, control = job[:3]
+    tag = job[3] if len(job) > 3 else "final"
+    runner.control = control
+    prepare_eval_appearance(env, suite, index)
+    task = eval_episode(env, suite, index)
+    pol = policy_wrapper(runner) if policy_wrapper else runner
+    rec = run_episode(env, task, tok.encode(task.text), policy=pol, beta=0.0, rng=rng, record=False, on_step=on_step)
+    return dict(suite=suite, index=index, control=control, tag=tag, text=task.text, group=task.group,
+                template=task.template, success=rec.success, arm_ok=rec.arm_ok, dist=rec.final_dist,
+                contact=rec.contact)
+
+
 def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: str, all_data: bool = False,
-                randomize: float = 0.8):
+                randomize: float = 0.8, reach_share: float = 0.3, record_every: int = 2):
     try:
         _init_process(1, nice=5)
         from ..lang.grammar import Tokenizer
-        from ..lang.tasks import TaskSampler
-        from ..rollout import eval_episode, kinematic_samples, new_episode, run_episode
+        from ..lang.tasks import MANIP_GROUPS, REACH_GROUPS, TaskSampler
+        from ..rollout import kinematic_samples, new_episode, run_episode
         from ..sim.env import BimanualEnv
 
         rng = np.random.default_rng(seed)
@@ -71,7 +92,8 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
         sampler = TaskSampler(rng, env.kin, all_data=all_data)
         runner, version = None, -1
         policy_path = Path(policy_path)
-        t_kin, t_dagger = 0.0, 0.0
+        t_demo, t_dagger = 0.0, 0.0
+        n_reach, n_manip = 0, 0      # samples produced per category (keeps the data mix balanced)
         out_q.put(("hello", wid, os.getpid()))
         while not ctl.stop.is_set():
             mode = ctl.mode.value
@@ -86,48 +108,59 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
                     job = job_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                suite, index, control = job
-                runner.control = control
-                prepare_eval_appearance(env, suite, index)
-                task = eval_episode(env, suite, index)
-                rec = run_episode(env, task, tok.encode(task.text), policy=runner, beta=0.0, rng=rng, record=False)
-                out_q.put(("eval_result", wid, dict(suite=suite, index=index, control=control, text=task.text,
-                                                    group=task.group, template=task.template, success=rec.success,
-                                                    arm_ok=rec.arm_ok, dist=rec.final_dist, contact=rec.contact)))
+                if runner is None:
+                    job_q.put(job)
+                    time.sleep(0.5)
+                    continue
+                out_q.put(("eval_result", wid, run_eval_job(env, runner, job, rng, tok)))
                 continue
             if rng.random() < randomize:
                 env.randomize_appearance(rng)
             else:
                 env.restore_appearance()
-            task, _ = new_episode(env, sampler, rng)
+            # the share of reach samples is kept near `reach_share` (manipulation episodes give ~10x
+            # more samples per episode than reach ones; without this, reaching would be forgotten)
+            reach = n_reach < reach_share * (n_reach + n_manip + 1)
+            group = _pick_group(rng, REACH_GROUPS if reach else MANIP_GROUPS)
+            try:
+                task, _ = new_episode(env, sampler, rng, group=group)
+            except RuntimeError:
+                continue  # no feasible task of this kind in 80 random scenes: draw another kind
             tokens = tok.encode(task.text)
             t0 = time.time()
-            # DAgger: ~20 % of the worker's time rolls out the learner (physics), the rest makes
-            # fresh kinematic expert demos (keeps scene diversity high, prevents overfitting).
-            if mode == MODE_DAGGER and runner is not None and t_dagger <= 0.25 * t_kin:
+            # DAgger: ~20 % of the worker's time rolls out the learner (physics); the rest makes fresh
+            # expert demos (keeps scene diversity high, prevents overfitting).
+            if mode == MODE_DAGGER and runner is not None and t_dagger <= 0.25 * t_demo:
                 runner.control = "goal" if rng.random() < 0.5 else "chunk"
-                rec = run_episode(env, task, tokens, policy=runner, beta=ctl.beta.value, rng=rng)
+                rec = run_episode(env, task, tokens, policy=runner, beta=ctl.beta.value, rng=rng,
+                                  record_every=record_every, cut_invalid=True)
                 t_dagger += time.time() - t0
                 if rec.contact and not rec.policy_driven:
+                    continue
+                if len(rec) == 0:
                     continue
                 kind = ("dagger_" + runner.control) if rec.policy_driven else "expert"
             elif task.manipulation:
                 # physics demo (contacts matter); half of them with small joint noise so the
                 # data also shows how the teacher recovers from errors (DART). Failed demos are dropped.
                 rec = run_episode(env, task, tokens, rng=rng, noise=0.02 if rng.random() < 0.5 else 0.0,
-                                  record_every=1)
-                t_kin += time.time() - t0
+                                  record_every=record_every)
+                t_demo += time.time() - t0
                 kind = "demo"
                 if not rec.success or len(rec) == 0:
                     continue
             else:
                 rec = kinematic_samples(env, task, tokens, rng)
-                t_kin += time.time() - t0
+                t_demo += time.time() - t0
                 kind = "kinematic"
                 if len(rec) == 0:
                     continue
+            if task.manipulation:
+                n_manip += len(rec)
+            else:
+                n_reach += len(rec)
             meta = dict(group=task.group, n=len(rec), success=rec.success, policy=rec.policy_driven, kind=kind,
-                        contact=rec.contact, version=version)
+                        contact=rec.contact, version=version, manip=task.manipulation)
             out_q.put(("episode", wid, rec.arrays(tokens), meta))
         env.close()
     except Exception:
@@ -201,19 +234,23 @@ def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir:
                     runner, extra = _load_runner(policy_path, env.kin)
                     version = ctl.version.value
                 try:
-                    suite, index, control = job_q.get(timeout=0.5)
+                    job = job_q.get(timeout=0.5)
                 except queue.Empty:
                     continue
-                runner.control = control
-                prepare_eval_appearance(env, suite, index)
-                task = eval_episode(env, suite, index)
-                rec = run_episode(env, task, tok.encode(task.text), policy=MapRunner(runner), beta=0.0,
-                                  record=False, on_step=make_step_cb(task, suite, index, 0, 0.0))
-                out_q.put(("eval_result", "eval", dict(suite=suite, index=index, control=control, text=task.text,
-                                                       group=task.group,
-                                                       template=task.template, success=rec.success,
-                                                       arm_ok=rec.arm_ok, dist=rec.final_dist, contact=rec.contact)))
-                history.append(dict(text=task.text, success=rec.success))
+                if runner is None:
+                    job_q.put(job)
+                    time.sleep(0.5)
+                    continue
+                suite, index = job[0], job[1]
+                holder = {}
+
+                def cb(t, env_, task_, _s=suite, _i=index):
+                    if "cb" not in holder:
+                        holder["cb"] = make_step_cb(task_, _s, _i, 0, 0.0)
+                    holder["cb"](t, env_, task_)
+                res = run_eval_job(env, runner, job, np.random.default_rng(index), tok, MapRunner, cb)
+                out_q.put(("eval_result", "eval", res))
+                history.append(dict(text=res["text"], success=res["success"]))
                 continue
             if not policy_path.exists() or ctl.version.value < 0:
                 time.sleep(0.5)

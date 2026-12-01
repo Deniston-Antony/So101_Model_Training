@@ -112,9 +112,10 @@ class RealRobotManager:
         self.mode = mode
         if mode == "mock":
             from ..sim.env import sample_layout
+            from ..sim.objects import BLOB_TYPES
             sim = self.env.sim.env
             rng = np.random.default_rng()
-            lay = sample_layout(rng, 4, 5)
+            lay = sample_layout(rng, 4, 5, types=BLOB_TYPES)
             seen, objs = set(), []
             for o in lay.objects:  # one object per colour, as for real self-training
                 if o.color not in seen:

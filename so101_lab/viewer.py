@@ -35,7 +35,7 @@ def main():
     from .rollout import MAX_STEPS
     from .sim.env import HOME_Q, BimanualEnv, Layout, SceneObject
     from .sim.expert import Expert
-    from .sim.scene import ARMS, OBJ_HEIGHT, MARKER_GROUP
+    from .sim.scene import ARMS, MARKER_GROUP
 
     env = BimanualEnv(render_policy=True, render_display=False, seed=0)
     tok = Tokenizer()
@@ -75,7 +75,8 @@ def main():
                 model, _ = load_policy(cmd["path"], "cpu")
                 runner = PolicyRunner(model, "cpu", control="goal", kin=env.kin)
             elif kind == "scene":
-                objs = [SceneObject(n, n.split("_")[0], n.split("_")[1], np.array([x, y, z])) for n, x, y, z in cmd["objects"]]
+                objs = [SceneObject(o[0], o[0].split("_", 1)[0], o[0].split("_", 1)[1], np.array(o[1:4]),
+                                    float(o[4]) if len(o) > 4 else 0.0) for o in cmd["objects"]]
                 with v.lock():
                     env.reset(Layout(objs), np.array(cmd.get("q") or np.concatenate([HOME_Q, HOME_Q])))
                 v.sync()

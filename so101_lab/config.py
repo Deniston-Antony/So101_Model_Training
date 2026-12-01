@@ -33,6 +33,14 @@ PRESETS = {
     "finetune": dict(workers=3, warmup_steps=40000, bc_iters=20000, dagger_iters=6000, buffer_gb=4.0,
                      batch=256, eval_every=4000, periodic_eval=16, lr=3e-4, min_lr=2e-5, warmup_iters=200,
                      init_from="models/so101_tinyvla_fp32.pt", all_data=True, final_eval=EVAL4(240)),
+    # train until better: rounds of training, each scored on fixed scenes; keeps the best, promotes it
+    # to models/ when it beats the deployed model; stops at the target score, after `patience` rounds
+    # without improvement or after `max_hours`; can be paused and continued at any time
+    "improve": dict(workers=3, warmup_steps=40000, buffer_gb=4.0, batch=256, eval_every=5000, periodic_eval=12,
+                    continuous=True, round_iters=15000, max_rounds=400, round_eval=dict(seen=48, new_looks=24),
+                    target=0.9, patience=6, max_hours=12.0, lr=1e-3, min_lr=5e-5, lr_round_decay=0.85,
+                    lr_floor=1.5e-4, bc_rounds=2, beta_start=0.5, beta_end=0.15, init_from="auto",
+                    final_eval=EVAL4(120)),
     # after real-world self-training: fine-tune on simulated + recorded real-robot episodes
     "real_finetune": dict(workers=3, warmup_steps=20000, bc_iters=15000, dagger_iters=0, buffer_gb=4.0,
                           batch=256, eval_every=3000, periodic_eval=12, lr=2e-4, min_lr=2e-5, warmup_iters=200,
@@ -55,6 +63,10 @@ COMMON = dict(
     all_data=False,                        # include held-out phrasings/objects in training
     randomize=0.8,                         # share of training episodes with randomised looks (sim-to-real)
     real_data=False, real_repeat=4,        # mix in episodes recorded on the physical robot
+    reach_share=0.3,                       # share of training samples from reaching tasks (the rest: manipulation)
+    record_every=2,                        # physics episodes: keep every 2nd step (more scenes per GB of replay)
+    continuous=False,                      # "improve" preset: rounds until better (see train/pipeline.py)
+    bc_iters=0, dagger_iters=0,
 )
 
 
@@ -66,6 +78,12 @@ def make_config(preset: str = DEFAULT_PRESET, **overrides) -> dict:
     cfg["preset"] = preset
     for k, v in overrides.items():
         if v is not None and k in cfg:
-            cfg[k] = type(cfg[k])(v) if not isinstance(cfg[k], dict) else v
-    cfg["total_iters"] = cfg["bc_iters"] + cfg["dagger_iters"]
+            if isinstance(cfg[k], bool):
+                cfg[k] = str(v).lower() in ("1", "true", "yes") if isinstance(v, str) else bool(v)
+            elif isinstance(cfg[k], dict):
+                import json
+                cfg[k] = json.loads(v) if isinstance(v, str) else dict(v)
+            else:
+                cfg[k] = type(cfg[k])(v)
+    cfg["total_iters"] = None if cfg.get("continuous") else cfg["bc_iters"] + cfg["dagger_iters"]
     return cfg

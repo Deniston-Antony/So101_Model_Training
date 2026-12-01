@@ -17,6 +17,7 @@ from so101_lab.real.perception import CameraModel  # noqa: E402
 from so101_lab.real.robot import RealBimanualEnv, RealConfig  # noqa: E402
 from so101_lab.real.self_train import RealWorld, self_train  # noqa: E402
 from so101_lab.sim.env import Layout, sample_layout  # noqa: E402
+from so101_lab.sim.objects import BLOB_TYPES  # noqa: E402
 
 
 class NoModel:
@@ -31,7 +32,7 @@ def main(episodes=int(sys.argv[1]) if len(sys.argv) > 1 else 6):
     env = RealBimanualEnv(RealConfig.mock())
     sim = env.sim.env
     rng = np.random.default_rng(11)
-    lay = sample_layout(rng, 4, 6)
+    lay = sample_layout(rng, 4, 6, types=BLOB_TYPES)
     seen, objs = set(), []
     for o in lay.objects:
         if o.color not in seen:

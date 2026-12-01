@@ -26,7 +26,7 @@ BOTH_PHRASES = _phrases(G.BOTH_WORDS)
 REL_PHRASES = {r: _phrases(p) for r, (_, p) in G.RELATIONS.items()}
 LOC_PHRASES = {l: _phrases(p) for l, (_, p, _) in G.LOCATIONS.items()}
 COLOR_OF = {w: c for c, ws in G.COLOR_WORDS.items() for w in ws}
-SHAPE_OF = {w: s for s, ws in G.SHAPE_WORDS.items() for w in ws}
+SHAPE_OF = {w.split()[-1]: s for s, ws in G.SHAPE_WORDS.items() for w in ws}  # head noun -> type
 
 
 @dataclass
@@ -140,15 +140,15 @@ def _manip(words, layout, mentions, arms_named) -> Task | None:
         giver = "right" if recv == "left" else "left"
         if len(arms_named) >= 2 and arms_named[0] != arms_named[-1]:
             giver = arms_named[0]
-        dest = np.array([HANDOVER_XY[0], HANDOVER_XY[1], o.pos[2]])
+        dest = np.array([HANDOVER_XY[0], HANDOVER_XY[1], o.half_h])
         return Task("", "give", "", {
             giver: ArmGoal("place", None, None, f"hand {o.name.replace('_', ' ')} over", obj=o.name, dest=dest),
             recv: ArmGoal("pick", None, None, f"receive {o.name.replace('_', ' ')}", obj=o.name,
                           dest=np.array([dest[0], dest[1], 0.12]), receive_from=giver)})
     if (ws & STACK or ("top" in ws and "on" in ws) or "onto" in ws) and len(objs) >= 2 and objs[1][0] is not None:
         b = objs[1][0]
-        if b.shape == "cube" and b is not o:
-            dest = np.array([b.pos[0], b.pos[1], b.pos[2] + 0.02 + o.pos[2]])
+        if b.kind.stack_base and o.kind.stackable and b is not o:
+            dest = np.array([b.pos[0], b.pos[1], b.pos[2] + b.half_h + o.half_h])
             arm = arm_for(o.pos[1])
             if arm:
                 return Task("", "stack", "", {arm: ArmGoal("place", None, None, f"stack {o.name.replace('_', ' ')} on "
@@ -159,7 +159,7 @@ def _manip(words, layout, mentions, arms_named) -> Task | None:
         _find(words, used, DIR_PHRASES, "dir", dirs)
         if dirs:
             (dx, dy), _ = G.PUSH_DIRS[dirs[0].value]
-            dest = np.array([o.pos[0] + dx * G.PUSH_DISTANCE, o.pos[1] + dy * G.PUSH_DISTANCE, o.pos[2]])
+            dest = np.array([o.pos[0] + dx * G.PUSH_DISTANCE, o.pos[1] + dy * G.PUSH_DISTANCE, o.half_h])
             arm = arm_for(o.pos[1])
             if arm:
                 return Task("", "push", "", {arm: ArmGoal("push", None, None, f"push {o.name.replace('_', ' ')} {dirs[0].value}",
@@ -169,11 +169,11 @@ def _manip(words, layout, mentions, arms_named) -> Task | None:
     dest = None
     if locs:
         (x, y), _, _ = G.LOCATIONS[locs[0].value]
-        dest, where = np.array([x, y, o.pos[2]]), locs[0].value.replace("_", " ")
+        dest, where = np.array([x, y, o.half_h]), locs[0].value.replace("_", " ")
     elif rels and len(objs) >= 2 and objs[1][0] is not None:
         r = objs[1][0]
         (dx, dy), _ = G.RELATIONS[rels[0].value]
-        dest = np.array([r.pos[0] + dx * G.RELATION_OFFSET, r.pos[1] + dy * G.RELATION_OFFSET, o.pos[2]])
+        dest = np.array([r.pos[0] + dx * G.RELATION_OFFSET, r.pos[1] + dy * G.RELATION_OFFSET, o.half_h])
         where = f"{rels[0].value.replace('_', ' ')} {r.name.replace('_', ' ')}"
     if dest is not None:
         arm = arm_for(o.pos[1])
@@ -242,7 +242,7 @@ def parse(text: str, layout: Layout, tok: G.Tokenizer, kin=None, q12=None) -> Ta
         q = None
         if kin is not None:
             seed = q12[:6] if arm == "left" else q12[6:]
-            q, _, _ = kin.solve(arm, target, seed if q12 is not None else HOME_Q)
+            q, _, _ = kin.solve(arm, target, seed if q12 is not None else HOME_Q, roll=0.0)
             if q is not None:
                 q = q.copy()
                 q[4], q[5] = 0.0, GRIPPER_OPEN

@@ -68,10 +68,13 @@ class TrainingManager:
             if state in ("running", "starting") and not _pid_alive(st.get("pid")):
                 state = "interrupted"
             final = st.get("final") or {}
+            best = st.get("best") or {}
             out.append(dict(id=st_path.parent.name, preset=st.get("preset"), state=state,
                             progress=st.get("progress"), started=st.get("started"), stage=st.get("stage"),
                             success=(final.get("suites") or {}).get("seen", {}).get("success") if final else None,
-                            control=final.get("best_control") if final else None))
+                            control=final.get("best_control") if final else None,
+                            best_score=best.get("score"), rounds=len(st.get("rounds") or []),
+                            iteration=st.get("iteration"), hours=round((st.get("active_seconds") or 0) / 3600, 2)))
         return sorted(out, key=lambda r: r.get("started") or 0, reverse=True)
 
     def current(self) -> Path | None:
@@ -100,28 +103,55 @@ class TrainingManager:
                         RUNS_DIR / run_id)
             return run_id
 
-    def resume(self, run_id: str) -> str:
+    def resume(self, run_id: str, overrides: dict | None = None) -> str:
+        """Continue a paused / stopped / interrupted run from where it left off."""
         with self.lock:
+            if self.running() and self.run_dir is not None and \
+                    _read_json(self.run_dir / "status.json", {}).get("state") == "paused":
+                try:  # it has saved everything and is just exiting
+                    self.proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    pass
             if self.running():
                 raise HTTPException(409, "a training run is already in progress")
             rd = RUNS_DIR / run_id
             if not (rd / "config.json").exists():
                 raise HTTPException(404, "unknown run")
-            self._spawn(["--run-dir", str(rd), "--resume"], rd)
+            st = _read_json(rd / "status.json", {})
+            if st.get("state") == "done":
+                raise HTTPException(409, "this run is complete; start a new one (the 'improve' preset continues "
+                                         "from the best model)")
+            sets = [f"{k}={v}" for k, v in (overrides or {}).items() if v not in (None, "")]
+            self._spawn(["--run-dir", str(rd), "--resume"] + (["--set", *sets] if sets else []), rd)
             return run_id
 
+    def _control(self, action: str) -> bool:
+        """Ask the running pipeline to pause (save everything) or to finish (final eval + export)."""
+        with self.lock:
+            if not self.running() or self.run_dir is None:
+                return False
+            (self.run_dir / "control.json").write_text(json.dumps(dict(action=action, time=time.time())))
+            return True
+
+    def pause(self) -> bool:
+        return self._control("pause")
+
+    def finish(self) -> bool:
+        return self._control("finish")
+
     def stop(self) -> bool:
+        """Stop = pause (the pipeline saves everything on SIGTERM too)."""
         with self.lock:
             if not self.running():
                 return False
-            os.killpg(self.proc.pid, signal.SIGTERM)
+            os.kill(self.proc.pid, signal.SIGTERM)
             return True
 
     def auto_resume(self) -> str | None:
         for r in self.runs():
             if r["state"] == "interrupted":
                 return self.resume(r["id"])
-            if r["state"] in ("done", "failed", "stopped"):
+            if r["state"] in ("done", "failed", "stopped", "paused"):
                 return None
         return None
 
@@ -218,7 +248,7 @@ def create_app(auto_resume: bool = True) -> FastAPI:
     @app.get("/api/overview")
     def overview():
         return dict(run=run_status(mgr.current()), runs=mgr.runs(), training=mgr.running(), resources=resources(),
-                    presets={k: dict(v, total_iters=v["bc_iters"] + v["dagger_iters"]) for k, v in PRESETS.items()},
+                    presets={k: make_config(k) for k in PRESETS},
                     budget=dict(gpu_gb=GPU_BUDGET_GB, ram_gb=RAM_BUDGET_GB, cpus=CPU_CORES),
                     test=session.snapshot(), models=available_models(), viewer=viewer.alive())
 
@@ -262,22 +292,51 @@ def create_app(auto_resume: bool = True) -> FastAPI:
             return dict(lines=[])
         return dict(lines=p.read_text().splitlines()[-lines:])
 
+    OVERRIDABLE = ("bc_iters", "dagger_iters", "warmup_steps", "buffer_gb", "workers", "lr", "target", "max_hours",
+                   "patience", "round_iters")
+
     @app.post("/api/train/start")
     def train_start(body: dict = Body(default={})):
         preset = body.get("preset") or "standard"
         if preset not in PRESETS:
             raise HTTPException(400, f"preset must be one of {list(PRESETS)}")
-        overrides = {k: body[k] for k in ("bc_iters", "dagger_iters", "warmup_steps", "buffer_gb", "workers", "lr")
-                     if body.get(k) not in (None, "")}
+        overrides = {k: body[k] for k in OVERRIDABLE if body.get(k) not in (None, "")}
         return dict(run_id=mgr.start(preset, overrides))
 
     @app.post("/api/train/stop")
     def train_stop():
         return dict(stopping=mgr.stop())
 
+    @app.post("/api/train/pause")
+    def train_pause():
+        """Save & pause: weights, optimiser, round state and replay buffer are saved; Continue resumes."""
+        if not mgr.pause():
+            raise HTTPException(409, "no training run in progress")
+        return dict(pausing=True)
+
+    @app.post("/api/train/finish")
+    def train_finish():
+        """Stop training now and finish: final evaluation of the best weights, export, promotion."""
+        if not mgr.finish():
+            raise HTTPException(409, "no training run in progress")
+        return dict(finishing=True)
+
     @app.post("/api/train/resume")
     def train_resume(body: dict = Body(...)):
-        return dict(run_id=mgr.resume(body["run_id"]))
+        overrides = {k: body[k] for k in ("target", "max_hours", "patience") if body.get(k) not in (None, "")}
+        return dict(run_id=mgr.resume(body["run_id"], overrides))
+
+    @app.get("/api/rounds/{run_id}")
+    def rounds(run_id: str):
+        p = RUNS_DIR / run_id / "rounds.jsonl"
+        out = []
+        if p.exists():
+            for line in p.read_text().splitlines():
+                try:
+                    out.append(json.loads(line))
+                except Exception:
+                    pass
+        return dict(rounds=out)
 
     @app.get("/api/examples")
     def examples(n: int = 24, seed: int | None = None):

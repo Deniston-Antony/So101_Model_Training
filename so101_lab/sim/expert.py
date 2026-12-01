@@ -68,25 +68,45 @@ class Expert:
 
 
 # ----------------------------------------------------------------------------- manipulation
-N_AUX = 8  # per arm: p1 (object / reach target, 3), p2 (destination, 3), sin(4 yaw), cos(4 yaw)
+# Per arm: p1 (object / reach target, 3), p2 (destination, 3), closing-direction features
+# (sin 4psi, cos 4psi, sin 2psi, cos 2psi), half width across the grasp (push: footprint radius),
+# half height. See objects.grasp_yaw_features.
+N_AUX = 12
 
 
 def yaw_feature(shape: str | None, yaw: float) -> np.ndarray:
-    if shape != "cube":
-        return np.zeros(2)  # round objects: any grasp angle works
-    return np.array([np.sin(4 * yaw), np.cos(4 * yaw)])
+    """Closing-direction features of an object of type `shape` lying at `yaw` (4 values)."""
+    from .objects import TYPES, grasp_yaw_features
+    return grasp_yaw_features(TYPES.get(shape) if shape else None, yaw)
+
+
+def size_feature(shape: str, mode: str) -> np.ndarray:
+    from .objects import TYPES
+    t = TYPES[shape]
+    return np.array([t.footprint if mode == "push" else t.half_w, t.half_h])
 
 
 def handover_ready(env, goal) -> bool:
     """The receiving arm may start once the giver has set the object down and backed off."""
     from ..lang.tasks import HANDOVER_XY
+    from .objects import type_of
     c = env.obj_pos(goal.obj)
-    if np.hypot(*(c[:2] - HANDOVER_XY)) > 0.03 or c[2] > 0.06:
+    if np.hypot(*(c[:2] - HANDOVER_XY)) > 0.03 or c[2] > type_of(goal.obj).half_h + 0.02:
         return False
     if env.held(goal.receive_from, goal.obj):
         return False
     t = env.tcp(goal.receive_from)
-    return bool(t[2] > 0.075 or np.hypot(*(t[:2] - c[:2])) > 0.09)
+    return bool(np.hypot(*(t[:2] - c[:2])) > 0.11)  # the giver has moved away (going home)
+
+
+def skill_target(mode: str, c, dest, shape: str, yaw: float, wait: bool = False):
+    """SkillTarget with the true geometry of an object (teacher side)."""
+    from .objects import TYPES
+    from .skills import SkillTarget
+    t = TYPES[shape]
+    w, h = size_feature(shape, mode)
+    return SkillTarget(mode, np.asarray(c, float), yaw + t.grasp_axis, dest, t.symmetry == 0, wait,
+                       sym=t.symmetry, half_w=float(w), half_h=float(h))
 
 
 class TaskExpert(Expert):
@@ -104,7 +124,7 @@ class TaskExpert(Expert):
 
     def arm_label(self, env, arm: str, q6: np.ndarray, tcp_start: dict):
         from ..lang.tasks import MODES
-        from .skills import ArmState, SkillTarget
+        from .skills import ArmState
         g = self.task.goals[arm]
         if g.mode in ("reach", "home", "hold"):
             if g.mode == "reach":
@@ -116,16 +136,16 @@ class TaskExpert(Expert):
             else:
                 p = tcp_start[arm]
                 goal = self._anchor.setdefault(arm, q6.copy())  # hold the starting pose (no sag creep)
-            return goal, MODES.index(g.mode), np.r_[p, p, 0.0, 0.0]
+            return goal, MODES.index(g.mode), np.r_[p, p, np.zeros(N_AUX - 6)]
         name = g.obj
         c = env.obj_pos(name)
-        shape = name.split("_")[1]
+        shape = name.split("_", 1)[1]
         yaw = env.obj_yaw(name)
-        aux = np.r_[c, g.dest, yaw_feature(shape, yaw)]
+        aux = np.r_[c, g.dest, yaw_feature(shape, yaw), size_feature(shape, g.mode)]
         if g.receive_from is not None and not env.held(arm, name) and not handover_ready(env, g):
             return self._anchor.setdefault(arm, q6.copy()), MODES.index("hold"), aux
         st = ArmState(q6, env.tcp(arm), env.held(arm, name))
-        goal = self.sk.goal(arm, st, SkillTarget(g.mode, c, yaw, g.dest, shape != "cube"))
+        goal = self.sk.goal(arm, st, skill_target(g.mode, c, g.dest, shape, yaw))
         return goal, MODES.index(g.mode), aux
 
     def label(self, env, q12: np.ndarray, tcp_start: dict, horizon: int = CHUNK):

@@ -103,7 +103,7 @@ class TaskSampler:
     def _ik(self, arm: str, target: np.ndarray, q_arm: np.ndarray) -> np.ndarray | None:
         if self.kin is None:
             return np.zeros(6)  # language-only use (examples) - no feasibility check
-        q, err, _ = self.kin.solve(arm, target, q_arm)
+        q, err, _ = self.kin.solve(arm, target, q_arm, roll=0.0)
         if q is None:
             return None
         q = q.copy()
@@ -358,29 +358,66 @@ class TaskSampler:
     def _reach(self, arm: str, p) -> bool:
         if self.kin is None:
             return True
-        q, _, pitch = self.kin.solve(arm, np.asarray(p, float), None, min_link_z=-1.0)
+        q, _, pitch = self.kin.solve(arm, np.asarray(p, float), None, min_link_z=-1.0, roll=0.0)
         return q is not None and pitch > 55.0
 
+    def _skills(self):
+        if getattr(self, "_sk", None) is None:
+            from ..sim.skills import SkillController
+            self._sk = SkillController(self.kin)
+        return self._sk
+
     def _graspable(self, layout, arm, o, qa) -> bool:
-        """Object can be grasped from above by `arm`, clear of neighbours and of the idle arm."""
-        if any(np.hypot(*(o.pos[:2] - x.pos[:2])) < 0.085 for x in layout.objects if x is not o):
+        """`arm` can grasp `o` the way the skill will (closing direction, height), with the fingers
+        clear of the neighbours."""
+        t = o.kind
+        if any(np.hypot(*(o.pos[:2] - x.pos[:2])) < t.footprint + x.kind.footprint + 0.035
+               for x in layout.objects if x is not o):
             return False
-        top = o.pos[2] + 0.02
-        return (self._reach(arm, [o.pos[0], o.pos[1], top + 0.055]) and
-                self._reach(arm, [o.pos[0] - 0.035, o.pos[1], o.pos[2] - 0.01]) and
-                self._reach(arm, [o.pos[0], o.pos[1] + (0.035 if arm == "right" else -0.035), o.pos[2] - 0.01]))
+        top = o.pos[2] + t.half_h
+        pre = np.array([o.pos[0], o.pos[1], top + 0.055])
+        if not self._reach(arm, pre):
+            return False
+        if self.kin is None:
+            return True
+        from ..sim.objects import grasp_dz
+        from ..sim.skills import FINGER_GAP
+        q_pre, _, _ = self.kin.solve(arm, pre, None, min_link_z=-1.0, roll=0.0)
+        phi, _ = self._skills().grasp_phi(arm, q_pre, o.yaw + t.grasp_axis, t.symmetry)
+        u = np.array([np.cos(phi), np.sin(phi)])
+        g = o.pos[:2] - u * (t.half_w + FINGER_GAP)
+        zg = o.pos[2] - t.half_h + grasp_dz(t.half_h)
+        return self._reach(arm, [g[0], g[1], zg]) and self._reach(arm, [g[0], g[1], zg + 0.03])
 
     def _place_ok(self, layout, arm, o, dest, ignore=()) -> bool:
-        if not (MAT_X[0] + 0.03 <= dest[0] <= MAT_X[1] - 0.02 and MAT_Y[0] + 0.03 <= dest[1] <= MAT_Y[1] - 0.03):
+        m = 0.6 * o.kind.footprint
+        if not (MAT_X[0] + max(0.03, m) <= dest[0] <= MAT_X[1] - max(0.02, m)
+                and MAT_Y[0] + max(0.03, m) <= dest[1] <= MAT_Y[1] - max(0.03, m)):
             return False
         if np.hypot(*(dest[:2] - o.pos[:2])) < 0.06:
             return False
-        if any(np.hypot(*(dest[:2] - x.pos[:2])) < 0.075 for x in layout.objects if x is not o and x.name not in ignore):
+        if any(np.hypot(*(dest[:2] - x.pos[:2])) < o.kind.footprint + x.kind.footprint + 0.02
+               for x in layout.objects if x is not o and x.name not in ignore):
             return False
-        return self._reach(arm, [dest[0], dest[1], dest[2] + 0.09]) and self._reach(arm, [dest[0], dest[1], dest[2] - 0.005])
+        return self._reach_held(arm, o, dest)
 
-    def _manip_obj(self, layout, arm, qa, shapes=("cube", "ball", "cylinder"), used=()):
-        objs = [o for o in self._targetable(layout) if o.shape in shapes and o not in used]
+    def _reach_held(self, arm, o, dest) -> bool:
+        """While carrying, the TCP sits beside the object (on the fixed finger), up to half width +
+        finger gap away in any horizontal direction: check carry and release heights around dest."""
+        from ..sim.objects import grasp_dz
+        from ..sim.skills import CARRY_CLEAR, FINGER_GAP
+        r = o.kind.half_w + FINGER_GAP
+        zr = dest[2] - o.half_h + grasp_dz(o.half_h)          # TCP height at release
+        zc = zr + CARRY_CLEAR + 0.005                          # TCP height while carrying in
+        for dx, dy in ((0.0, 0.0), (-r, 0.0), (r, 0.0), (0.0, r), (0.0, -r)):
+            for z in (zr, zc):
+                if not self._reach(arm, [dest[0] + dx, dest[1] + dy, z]):
+                    return False
+        return True
+
+    def _manip_obj(self, layout, arm, qa, need: str | None = None, used=()):
+        """An object `arm` (or the arm on its side) can grasp. need: 'pushable' / 'stackable'."""
+        objs = [o for o in self._targetable(layout) if o not in used and (need is None or getattr(o.kind, need))]
         self.rng.shuffle(objs)
         for o in objs:
             a = arm or side_arm(o.pos[1])
@@ -449,21 +486,22 @@ class TaskSampler:
         return None
 
     def _t_stack(self, layout, qa):
-        r = self._manip_obj(layout, None, qa, shapes=("cube", "cylinder"))
+        r = self._manip_obj(layout, None, qa, need="stackable")
         if r is None:
             return None
         o, arm = r
-        bases = [x for x in layout.objects if x is not o and x.shape == "cube"]
+        bases = [x for x in layout.objects if x is not o and x.kind.stack_base]
         self.rng.shuffle(bases)
         for b in bases:
-            dest = np.array([b.pos[0], b.pos[1], b.pos[2] + 0.02 + o.pos[2]])
+            dest = np.array([b.pos[0], b.pos[1], b.pos[2] + b.half_h + o.half_h])
             if side_arm(dest[1]) not in (arm, None):
                 continue
             if np.hypot(*(dest[:2] - o.pos[:2])) < 0.06:
                 continue
-            if any(np.hypot(*(dest[:2] - x.pos[:2])) < 0.075 for x in layout.objects if x not in (o, b)):
+            if any(np.hypot(*(dest[:2] - x.pos[:2])) < o.kind.footprint + x.kind.footprint + 0.02
+                   for x in layout.objects if x not in (o, b)):
                 continue
-            if not (self._reach(arm, [dest[0], dest[1], dest[2] + 0.09]) and self._reach(arm, dest)):
+            if not self._reach_held(arm, o, dest):
                 continue
             tpl = self.ph.template("stack")
             text = self.ph.fill(tpl, arm=self.ph.arm_phrase(arm), obj=self._ref(layout, o), obj2=self._ref(layout, b))
@@ -472,7 +510,7 @@ class TaskSampler:
         return None
 
     def _t_push(self, layout, qa):
-        r = self._manip_obj(layout, None, qa, shapes=("cube", "cylinder"))
+        r = self._manip_obj(layout, None, qa, need="pushable")
         if r is None:
             return None
         o, arm = r
@@ -486,8 +524,8 @@ class TaskSampler:
                 continue
             if not self._place_ok(layout, arm, o, dest):
                 continue
-            behind = o.pos[:2] - u * 0.052
-            if any(np.hypot(*(behind - x.pos[:2])) < 0.05 for x in layout.objects if x is not o):
+            behind = o.pos[:2] - u * (o.kind.footprint + 0.032)
+            if any(np.hypot(*(behind - x.pos[:2])) < x.kind.footprint + 0.03 for x in layout.objects if x is not o):
                 continue
             if not (self._reach(arm, [behind[0], behind[1], 0.02]) and self._reach(arm, [dest[0], dest[1], 0.02])):
                 continue
@@ -503,10 +541,13 @@ class TaskSampler:
             return None
         o, giver = r
         recv = "right" if giver == "left" else "left"
-        dest = np.array([HANDOVER_XY[0], HANDOVER_XY[1], o.pos[2]])
+        dest = np.array([HANDOVER_XY[0], HANDOVER_XY[1], o.half_h])
         if not self._place_ok(layout, giver, o, dest):
             return None
-        if not (self._reach(recv, [dest[0], dest[1], dest[2] + 0.075]) and self._reach(recv, [dest[0] - 0.035, dest[1], 0.0])):
+        reach_off = o.kind.half_w + 0.015
+        if not (self._reach(recv, [dest[0], dest[1], dest[2] + o.half_h + 0.055]) and
+                self._reach(recv, [dest[0] - reach_off, dest[1], 0.005]) and
+                self._reach(recv, [dest[0], dest[1] + (reach_off if recv == "right" else -reach_off), 0.005])):
             return None
         tpl = self.ph.template("give")
         text = self.ph.fill(tpl, arm=self.ph.arm_phrase(giver), a2=self.ph.arm_phrase(recv), obj=self._ref(layout, o))

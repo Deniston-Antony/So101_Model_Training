@@ -1,14 +1,28 @@
 """Autonomous training pipeline for TinyVLA.
 
+Fixed presets (smoke | quick | standard | full | finetune | real_finetune):
     setup -> collect (expert demos) -> train_bc -> dagger -> final_eval -> export -> done
 
-Run:  python -m so101_lab.train.pipeline --run-dir runs/<id> --preset standard [--resume]
+"improve" preset - train until it performs better:
+    setup -> collect -> rounds (train ~15k iterations, then score on fixed scenes; repeat) -> final_eval -> export
+  The best round so far is kept in runs/<id>/best/ and promoted to models/ as soon as it beats
+  the deployed model. It stops at the target success, after `patience` rounds without
+  improvement, after `max_hours` of training, or when the user presses "Finish".
+
+Save & pause / Continue (any preset): the web server writes runs/<id>/control.json with
+{"action": "pause"} (or "finish"). The pipeline then saves everything - weights, optimiser, round
+state, the GPU replay buffer (to runs/<id>/replay/) and a usable copy of the current model
+(runs/<id>/paused/) - and exits. `--resume` continues exactly where it stopped. SIGTERM (stop /
+shutdown) is handled the same way.
+
+Run:  python -m so101_lab.train.pipeline --run-dir runs/<id> --preset improve [--resume]
 
 Everything the web UI shows comes from files in the run directory:
   status.json   current state (atomic rewrite ~2x per second)
   metrics.jsonl training curves          evals.jsonl   periodic evaluation results
-  log.txt       human-readable log       live/         latest evaluation frames
-  checkpoint.pt resumable state          policy_latest.pt  weights handed to workers
+  rounds.jsonl  round scores ("improve") log.txt       human-readable log
+  live/         latest evaluation frames  checkpoint.pt resumable state
+  policy_latest.pt  weights handed to workers
 """
 from __future__ import annotations
 
@@ -19,6 +33,7 @@ import math
 import multiprocessing as mp
 import os
 import queue
+import shutil
 import signal
 import sys
 import time
@@ -28,13 +43,14 @@ from pathlib import Path
 
 import numpy as np
 
-from ..config import GPU_BUDGET_GB, MODELS_DIR, make_config
+from ..config import GPU_BUDGET_GB, MODELS_DIR, ROOT, make_config
+from ..sim.expert import N_AUX
 from ..viz import atomic_write
-N_AUX = 8   # per-arm auxiliary targets (see sim/expert.py)
-N_MODES = 6  # reach, home, hold, pick, place, push
-CAPABILITIES = "reach+pick+place+stack+push+handover"
 
-STAGES = [
+N_MODES = 6  # reach, home, hold, pick, place, push
+CAPABILITIES = "reach+pick+place+stack+push+handover+everyday-objects"
+
+STAGES_FIXED = [
     ("setup", "Environment & model setup"),
     ("collect", "Expert demonstrations"),
     ("train_bc", "Behaviour cloning"),
@@ -42,7 +58,23 @@ STAGES = [
     ("final_eval", "Final evaluation"),
     ("export", "Export small model"),
 ]
-STAGE_WEIGHT = {"setup": 0.02, "collect": 0.06, "train_bc": 0.40, "dagger": 0.42, "final_eval": 0.09, "export": 0.01}
+STAGES_ROUNDS = [
+    ("setup", "Environment & model setup"),
+    ("collect", "Expert demonstrations"),
+    ("rounds", "Train until better (rounds)"),
+    ("final_eval", "Final evaluation"),
+    ("export", "Export small model"),
+]
+STAGE_WEIGHT = {"setup": 0.02, "collect": 0.06, "train_bc": 0.40, "dagger": 0.42, "final_eval": 0.09, "export": 0.01,
+                "rounds": 0.82}
+
+
+class Interrupt(Exception):
+    """Raised inside the run when the user pauses (or finishes) it."""
+
+    def __init__(self, action: str):
+        super().__init__(action)
+        self.action = action
 
 
 def wilson(k: int, n: int, z: float = 1.96):
@@ -53,6 +85,25 @@ def wilson(k: int, n: int, z: float = 1.96):
     c = (p + z * z / (2 * n)) / den
     h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
     return (max(0.0, c - h), min(1.0, c + h))
+
+
+def deploy_score(res: dict | None) -> float:
+    """0.5 x seen + 0.15 x unseen phrasing + 0.15 x unseen objects + 0.2 x new looks (best read-out)."""
+    su = (res or {}).get("suites") or {}
+    seen = su.get("seen", {}).get("success")
+    if seen is None:
+        return -1.0
+    return 0.5 * seen + 0.15 * su.get("unseen_phrasing", {}).get("success", seen) + \
+        0.15 * su.get("unseen_objects", {}).get("success", seen) + 0.2 * su.get("new_looks", {}).get("success", seen)
+
+
+def round_score(res: dict | None) -> float:
+    """Score of a round evaluation: 0.7 x seen + 0.3 x new looks (best read-out)."""
+    su = (res or {}).get("suites") or {}
+    seen = su.get("seen", {}).get("success")
+    if seen is None:
+        return -1.0
+    return 0.7 * seen + 0.3 * su.get("new_looks", {}).get("success", seen)
 
 
 # ============================================================================ run state
@@ -67,13 +118,15 @@ class RunState:
                 old = json.loads((self.dir / "status.json").read_text())
             except Exception:
                 old = {}
+        stages = STAGES_ROUNDS if cfg.get("continuous") else STAGES_FIXED
         self.status = dict(
             run_id=self.dir.name, preset=cfg["preset"], config=cfg, state="starting", stage="setup",
-            stages=[dict(key=k, label=l, status="pending", progress=0.0) for k, l in STAGES],
+            stages=[dict(key=k, label=l, status="pending", progress=0.0) for k, l in stages],
             progress=0.0, eta_s=None, started=old.get("started", time.time()), pid=os.getpid(),
-            iteration=0, total_iters=cfg["total_iters"], latest={}, eval=None, evals=[], data={},
-            model={}, final=None, export=None, message="", resumed=resume,
-            active_seconds=old.get("active_seconds", 0.0),
+            iteration=0, total_iters=cfg.get("total_iters"), latest={}, eval=None, evals=[], data={},
+            model={}, final=None, export=None, message="", resumed=resume, continuous=bool(cfg.get("continuous")),
+            active_seconds=old.get("active_seconds", 0.0), rounds=old.get("rounds", []), best=old.get("best"),
+            target=cfg.get("target"), max_hours=cfg.get("max_hours"), pauses=old.get("pauses", 0),
         )
         self._t_active = time.time()
         self._last_write = 0.0
@@ -134,7 +187,8 @@ class RunState:
 
 # ============================================================================ GPU replay
 class GPUReplay:
-    """FIFO replay buffer that lives on the GPU (images as uint8)."""
+    """FIFO replay buffer that lives on the GPU (images as uint8). Can be saved to / loaded from
+    disk (Save & pause), streamed in chunks so host memory stays small."""
 
     def __init__(self, capacity: int, device, chunk: int = 10, max_tokens: int = 32):
         import torch
@@ -167,6 +221,11 @@ class GPUReplay:
         if n > self.cap:
             arrays = {k: v[-self.cap:] for k, v in arrays.items()}
             n = self.cap
+        aux = arrays["aux"]
+        if aux.shape[-1] != N_AUX:  # data recorded with an older label layout (e.g. real-robot runs)
+            pad = np.zeros((*aux.shape[:-1], N_AUX), np.float32)
+            pad[..., :min(N_AUX, aux.shape[-1])] = aux[..., :N_AUX]
+            arrays = dict(arrays, aux=pad)
         first = min(n, self.cap - self.ptr)
         for k, buf in self.data.items():
             src = torch.from_numpy(np.ascontiguousarray(arrays[k])).to(self.device)
@@ -183,6 +242,46 @@ class GPUReplay:
         idx = self.torch.randint(0, self.size, (b,), device=self.device)
         return {k: v[idx] for k, v in self.data.items()}
 
+    def save(self, path: Path, chunk: int = 4096) -> int:
+        """Write the filled part to path/<key>.npy (+ meta.json). Returns bytes written."""
+        path = Path(path)
+        tmp = path.with_name(path.name + ".tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        total = 0
+        for k, buf in self.data.items():
+            arr = np.lib.format.open_memmap(tmp / f"{k}.npy", mode="w+", dtype=np.dtype(str(buf.dtype).split(".")[-1]),
+                                            shape=(self.size, *buf.shape[1:]))
+            for i in range(0, self.size, chunk):
+                arr[i:i + chunk] = buf[i:min(self.size, i + chunk)].cpu().numpy()
+            arr.flush()
+            total += arr.nbytes
+            del arr
+        (tmp / "meta.json").write_text(json.dumps(dict(size=self.size, ptr=self.ptr, added=self.added, cap=self.cap,
+                                                       n_aux=N_AUX)))
+        shutil.rmtree(path, ignore_errors=True)
+        os.replace(tmp, path)
+        return total
+
+    def load(self, path: Path, chunk: int = 4096) -> int:
+        """Fill the buffer from a saved copy (as much as fits). Returns samples loaded."""
+        path = Path(path)
+        meta = json.loads((path / "meta.json").read_text())
+        if meta.get("n_aux") != N_AUX:
+            return 0
+        n = min(int(meta["size"]), self.cap)
+        for k, buf in self.data.items():
+            arr = np.load(path / f"{k}.npy", mmap_mode="r")
+            if arr.shape[1:] != tuple(buf.shape[1:]):
+                return 0
+            for i in range(0, n, chunk):
+                j = min(n, i + chunk)
+                buf[i:j] = self.torch.from_numpy(np.ascontiguousarray(arr[i:j])).to(self.device, buf.dtype)
+        self.size = n
+        self.ptr = int(meta["ptr"]) % self.cap if n == self.cap else n % self.cap
+        self.added = int(meta.get("added", n))
+        return n
+
 
 # ============================================================================ pipeline
 class Pipeline:
@@ -191,10 +290,11 @@ class Pipeline:
         self.cfg = cfg
         self.resume = resume
         self.st = RunState(run_dir, cfg, resume)
-        self.stop_requested = False
+        self.stop_requested = False      # SIGTERM / SIGINT: save everything and exit (like pause)
         self.procs: dict = {}
         self.restarts = 0
         self.policy_path = run_dir / "policy_latest.pt"
+        self.control_path = run_dir / "control.json"
         self.version = -1
         self.ep_stats = deque(maxlen=400)
         self.rate_t0 = time.time()
@@ -202,19 +302,43 @@ class Pipeline:
         self.incoming_rate = 0.0
         self.total_steps_in = 0
         self.total_episodes = 0
-        self.final_results: list = []
+        self.eval_results: dict = {}     # tag -> list of eval results
         self.it = 0
         self.last_eval = None
-        self.credit = 0.0            # replay-ratio token bucket (samples the trainer may still draw)
-        self.wait_s = 0.0            # time spent waiting for fresh data
-        self.snapshots: dict = {}    # version -> EMA weights (CPU) awaiting evaluation
-        self.scores: dict = {}       # version -> dict(score, iteration, ...)
+        self.credit = 0.0                # replay-ratio token bucket (samples the trainer may still draw)
+        self.wait_s = 0.0                # time spent waiting for fresh data
+        self.snapshots: dict = {}        # version -> EMA weights (CPU) awaiting evaluation
+        self.scores: dict = {}           # version -> dict(score, iteration, ...)
         self.latest_val = None
         self.pcfg_dict = None
+        self.round = 0                   # "improve": current round
+        self.round_start_it = 0
+        self.no_improve = 0
+        self.finishing = False
+
+    # ------------------------------------------------------------------ control (pause / finish)
+    def check_control(self) -> None:
+        """Raise Interrupt('pause') or switch to finishing when the user asked for it."""
+        if self.stop_requested:
+            raise Interrupt("pause")
+        try:
+            raw = self.control_path.read_text()
+        except OSError:
+            return
+        try:
+            action = json.loads(raw).get("action")
+        except Exception:
+            action = None
+        self.control_path.unlink(missing_ok=True)
+        if action == "pause":
+            raise Interrupt("pause")
+        if action == "finish" and not self.finishing:
+            self.finishing = True
+            self.st.log("finish requested: wrapping up with the best weights so far")
 
     # ------------------------------------------------------------------ workers
     def start_workers(self):
-        from .workers import Control, data_worker, evaluator
+        from .workers import Control, evaluator
         ctx = mp.get_context("spawn")
         self.ctx = ctx
         self.out_q = ctx.Queue(maxsize=48)
@@ -235,7 +359,8 @@ class Pipeline:
         from .workers import data_worker
         p = self.ctx.Process(target=data_worker, name=f"sim-worker-{i}",
                              args=(i, seed, self.out_q, self.job_q, self.ctl, str(self.policy_path),
-                                   bool(self.cfg.get("all_data", False)), float(self.cfg.get("randomize", 0.8))),
+                                   bool(self.cfg.get("all_data", False)), float(self.cfg.get("randomize", 0.8)),
+                                   float(self.cfg.get("reach_share", 0.3)), int(self.cfg.get("record_every", 2))),
                              daemon=True)
         p.start()
         self.procs[i] = p
@@ -249,7 +374,7 @@ class Pipeline:
                 self.st.log(f"worker {k} exited (code {p.exitcode}); restarting")
                 if k == "eval":
                     from .workers import evaluator
-                    suite = {"seen": 32}
+                    suite = {"seen": int(self.cfg.get("periodic_eval", 16))}
                     np_ = self.ctx.Process(target=evaluator, name="evaluator",
                                            args=(int(time.time()) % 100000, self.out_q, self.job_q, self.ctl,
                                                  str(self.policy_path), str(self.run_dir / "live"), suite), daemon=True)
@@ -274,6 +399,9 @@ class Pipeline:
             if p.is_alive():
                 p.terminate()
             p.join(timeout=2)
+        for q in (getattr(self, "out_q", None), getattr(self, "job_q", None)):
+            if q is not None:
+                q.cancel_join_thread()  # never block the process exit on unread queue data
 
     # ------------------------------------------------------------------ messages
     def drain(self, max_items: int = 8, timeout: float = 0.0) -> int:
@@ -306,6 +434,7 @@ class Pipeline:
                 self.last_eval = rec
                 self.st.status["eval"] = rec
                 self.st.status["evals"].append(rec)
+                self.st.status["evals"] = self.st.status["evals"][-300:]
                 self.st.eval_record(rec)
                 g, c = rec.get("success_seen_goal"), rec.get("success_seen_chunk")
                 self.st.log(f"eval @it {rec.get('iteration')}: success on {rec.get('episodes')} fixed episodes - "
@@ -315,11 +444,9 @@ class Pipeline:
                     snap = self.snapshots.get(v, {})
                     self.scores[v] = dict(score=(g + c) / 2, goal=g, chunk=c, iteration=rec.get("iteration"),
                                           val_loss=snap.get("val_loss"))
-                    best = self.best_version()
-                    if best == v:
-                        self.st.status["best"] = dict(version=v, **self.scores[v])
             elif kind == "eval_result":
-                self.final_results.append(msg[2])
+                res = msg[2]
+                self.eval_results.setdefault(res.get("tag", "final"), []).append(res)
             elif kind == "hello":
                 self.st.log(f"worker {msg[1]} ready (pid {msg[2]})")
             elif kind == "error":
@@ -339,8 +466,9 @@ class Pipeline:
         from .workers import MODE_NAMES
         pol = [m for m in self.ep_stats if m["policy"]]
         pol_goal = [m for m in pol if m.get("kind") == "dagger_goal"]
-        exp = [m for m in self.ep_stats if m.get("kind") == "expert"]
+        exp = [m for m in self.ep_stats if m.get("kind") in ("expert", "demo")]
         kin = [m for m in self.ep_stats if m.get("kind") == "kinematic"]
+        n_steps = sum(m.get("n", 0) for m in self.ep_stats) or 1
         return dict(buffer=self.replay.size, capacity=self.replay.cap, val=self.val.size if self.val else 0,
                     incoming_steps_per_s=round(self.incoming_rate, 1), episodes=self.total_episodes,
                     steps_total=self.total_steps_in, mode=MODE_NAMES.get(self.ctl.mode.value, "?"),
@@ -351,10 +479,11 @@ class Pipeline:
                     learner_episodes=len(pol),
                     expert_success=round(float(np.mean([m["success"] for m in exp])), 3) if exp else None,
                     recent_kinematic_share=round(len(kin) / max(1, len(self.ep_stats)), 2),
+                    reach_sample_share=round(sum(m.get("n", 0) for m in self.ep_stats if not m.get("manip")) / n_steps, 2),
                     workers=sum(p.is_alive() for p in self.procs.values()), restarts=self.restarts,
                     buffer_gb=round(self.replay.cap * GPUReplay.bytes_per_sample() / 1e9, 2))
 
-    # ------------------------------------------------------------------ main
+    # ------------------------------------------------------------------ data
     def _load_real_data(self, cfg) -> None:
         """Episodes recorded on the physical robot (real/self_train.py) join the replay buffer,
         repeated `real_repeat` times so they are not drowned by simulated data."""
@@ -370,390 +499,65 @@ class Pipeline:
             n += len(d["q"])
         self.st.log(f"loaded {len(files)} real-robot episodes ({n} steps) x{cfg.get('real_repeat', 4)} into the replay buffer")
 
-    def run(self):
-        import torch
-        cfg = self.cfg
+    def collect(self, need: int):
         st = self.st
-        st.status["state"] = "running"
-        st.set_stage("setup")
-        st.log(f"run {self.run_dir.name}: preset={cfg['preset']} resume={self.resume}")
-        torch.set_num_threads(1)
-        torch.backends.cudnn.benchmark = True
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
-        dev = torch.device("cuda")
-        total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
-        # GPU budget: the trainer's allocator is capped; the remaining ~1.6 GB of the 8 GB budget
-        # covers the CUDA context and the EGL rendering contexts of the workers/evaluator/UI.
-        frac = min(0.95, max(0.1, (GPU_BUDGET_GB - 1.6) / total_gb))
-        torch.cuda.set_per_process_memory_fraction(frac, 0)
-        st.log(f"GPU budget {GPU_BUDGET_GB:.1f} GB of {total_gb:.1f} GB -> trainer allocator cap {frac * total_gb:.2f} GB")
-
-        from ..lang.grammar import MAX_TOKENS, Tokenizer
-        from ..model.policy import PolicyConfig, TinyVLA, count_params
-        from ..model.runner import (AUX_CENTER, AUX_SCALE, CHUNK_SCALE, images_to_tensor, q_to_tensor,
-                                    save_policy)
-        from ..sim.expert import CHUNK
-        from .workers import MODE_DAGGER, MODE_EVAL, MODE_EXPERT, MODE_PAUSE
-
-        tok = Tokenizer()
-        (self.run_dir / "vocab.json").write_text(json.dumps(tok.vocab))
-        pcfg = PolicyConfig(vocab_size=len(tok), max_tokens=MAX_TOKENS, chunk=CHUNK)
-        model = TinyVLA(pcfg).to(dev)
-        ema = copy.deepcopy(model).eval()
-        for p in ema.parameters():
-            p.requires_grad_(False)
-        n_params = count_params(model)
-        st.status["model"] = dict(params=n_params, size_fp32_mb=round(n_params * 4 / 1e6, 2),
-                                  size_fp16_mb=round(n_params * 2 / 1e6, 2), config=pcfg.to_dict(), vocab=len(tok))
-        st.log(f"TinyVLA: {n_params:,} parameters ({n_params * 4 / 1e6:.2f} MB fp32, {n_params * 2 / 1e6:.2f} MB fp16)")
-        decay, no_decay = [], []
-        for n_, p in model.named_parameters():
-            (no_decay if p.dim() < 2 or "emb" in n_ or "pos" in n_ or "arm_q" in n_ else decay).append(p)
-        opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg["weight_decay"]},
-                                 {"params": no_decay, "weight_decay": 0.0}], lr=cfg["lr"], betas=(0.9, 0.98),
-                                fused=True)
-        if cfg.get("init_from"):
-            from ..config import ROOT
-            src = Path(cfg["init_from"])
-            src = src if src.is_absolute() else ROOT / src
-            ck0 = torch.load(src, map_location="cpu", weights_only=False)
-            model.load_state_dict(ck0["state_dict"])
-            ema.load_state_dict(ck0["state_dict"])
-            st.log(f"initialised from {src.name} (fine-tuning)")
-        if cfg.get("all_data"):
-            st.log("training on ALL phrasings and objects (held-out sets included) for deployment")
-        it0 = 0
-        ckpt_path = self.run_dir / "checkpoint.pt"
-        if self.resume and ckpt_path.exists():
-            ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-            model.load_state_dict(ck["model"])
-            ema.load_state_dict(ck["ema"])
-            opt.load_state_dict(ck["opt"])
-            it0 = ck["iteration"]
-            self.version = ck.get("version", 0)
-            st.status["evals"] = ck.get("evals", [])
-            st.log(f"resumed from checkpoint at iteration {it0}")
-        self.it = it0
-        st.status["iteration"] = it0
-
-        # replay buffers on the GPU
-        bps = GPUReplay.bytes_per_sample(CHUNK, MAX_TOKENS)
-        cap = int(cfg["buffer_gb"] * 1e9 / bps)
-        self.replay = GPUReplay(cap, dev, CHUNK, MAX_TOKENS)
-        self.val = GPUReplay(min(4000, max(256, cap // 25)), dev, CHUNK, MAX_TOKENS)
-        self._load_real_data(cfg)
-        st.log(f"GPU replay buffer: {cap:,} samples ({cap * bps / 1e9:.2f} GB) + validation {self.val.cap:,}")
-
-        chunk_scale = torch.as_tensor(CHUNK_SCALE, device=dev)
-        aux_c = torch.as_tensor(AUX_CENTER, device=dev)
-        aux_s = torch.as_tensor(AUX_SCALE, device=dev)
-        cmodel = model
-        if cfg["compile"]:
-            try:
-                cmodel = torch.compile(model)
-            except Exception as e:  # pragma: no cover
-                st.log(f"torch.compile unavailable ({e}); running eagerly")
-
-        self.pcfg_dict = pcfg.to_dict()
-
-        def publish(stage):
-            self.version += 1
-            save_policy(self.policy_path, ema, extra=dict(iteration=self.it, stage=stage, version=self.version))
-            self.ctl.version.value = self.version
-            self.snapshots[self.version] = dict(iteration=self.it, val_loss=self.latest_val,
-                                                state={k: v.detach().cpu().clone() for k, v in ema.state_dict().items()})
-            # keep the newest few (awaiting evaluation) plus the best evaluated one
-            best = self.best_version()
-            for old in sorted(self.snapshots)[:-16]:
-                if old != best:
-                    self.snapshots.pop(old, None)
-
-        def save_checkpoint():
-            tmp = ckpt_path.with_suffix(".tmp")
-            torch.save(dict(model=model.state_dict(), ema=ema.state_dict(), opt=opt.state_dict(), iteration=self.it,
-                            version=self.version, cfg=cfg, evals=st.status["evals"][-200:]), tmp)
-            os.replace(tmp, ckpt_path)
-
-        # ---------------------------------------------------------------- collect
-        self.start_workers()
-        in_dagger_already = it0 >= cfg["bc_iters"]
-        if in_dagger_already and self.policy_path.exists():
-            self.ctl.version.value = self.version
         st.set_stage("collect")
-        need = cfg["warmup_steps"] if not self.resume else min(cfg["warmup_steps"], max(cfg["batch"] * 20, cfg["warmup_steps"] // 2))
         t0 = time.time()
+        k = 0
         while self.replay.size < need:
-            if self.stop_requested:
-                return self.finish_stopped(save_checkpoint)
             self.drain(max_items=16, timeout=0.5)
             st.stage_progress(self.replay.size / need)
             st.status["data"] = self.data_status()
             el = time.time() - t0
             st.status["eta_s"] = None if self.replay.size == 0 else el / max(self.replay.size, 1) * (need - self.replay.size)
             st.write()
+            k += 1
+            if k % 4 == 0:
+                self.check_control()
             if time.time() - t0 > 5:
                 self.check_workers()
-        st.log(f"collected {self.replay.size:,} expert steps from {self.total_episodes} demonstrations in {time.time() - t0:.0f}s")
+        st.log(f"collected {self.replay.size:,} steps from {self.total_episodes} demonstrations in {time.time() - t0:.0f}s")
 
-        # ---------------------------------------------------------------- train
-        total = cfg["total_iters"]
-        bsz = cfg["batch"]
-        stage = "train_bc" if it0 < cfg["bc_iters"] else "dagger"
-        if stage == "dagger":
-            self.ctl.mode.value = MODE_DAGGER
-        st.set_stage(stage, 0.0)
-        params = [p for p in model.parameters()]
-        ema_params = [p for p in ema.parameters()]
-
-        def lr_at(i):
-            if i < cfg["warmup_iters"]:
-                return cfg["lr"] * (i + 1) / cfg["warmup_iters"]
-            p = (i - cfg["warmup_iters"]) / max(1, total - cfg["warmup_iters"])
-            return cfg["min_lr"] + 0.5 * (cfg["lr"] - cfg["min_lr"]) * (1 + math.cos(math.pi * min(1.0, p)))
-
-        def compute_loss(net, batch, augment):
-            imgs = images_to_tensor({k: batch[k] for k in ("global", "left", "right")}, dev, augment=augment)
-            qn = q_to_tensor(batch["q"], dev)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                out = net(imgs, qn, batch["tokens"])
-            pred = out["chunk"].float()
-            tgt = batch["chunk"] / chunk_scale
-            l_act = (pred - tgt).abs().mean()
-            l_aux = torch.nn.functional.smooth_l1_loss(out["aux"].float(), (batch["aux"] - aux_c) / aux_s)
-            l_mode = torch.nn.functional.cross_entropy(out["mode"].float().reshape(-1, N_MODES), batch["modes"].reshape(-1))
-            first = ((pred[:, 0] - tgt[:, 0]) * chunk_scale[0]).abs().mean()  # rad, first action
-            aux_err = ((out["aux"].float() * aux_s + aux_c) - batch["aux"])[..., :3].norm(dim=-1).mean()  # metres
-            loss = l_act + cfg["aux_weight"] * l_aux + cfg["mode_weight"] * l_mode
-            return loss, dict(l_act=l_act, l_aux=l_aux, l_mode=l_mode, first_rad=first, aux_m=aux_err)
-
-        if not self.policy_path.exists() or self.version < 0:
-            publish(stage)
-        t_last_ckpt = time.time()
-        t_log = time.time()
-        it_log = it0
-        acc = {}
-        compiled_ok = False
-        if not compiled_ok and cfg["compile"]:
-            st.log("compiling the model for the GPU (one-time, about a minute)...")
-            st.status["message"] = "compiling the model for the GPU (one-time, about a minute)"
-            st.write(force=True)
-        for it in range(it0, total):
-            self.it = it
-            if self.stop_requested:
-                return self.finish_stopped(save_checkpoint)
-            new_stage = "train_bc" if it < cfg["bc_iters"] else "dagger"
-            if new_stage != stage:
-                stage = new_stage
-                st.set_stage(stage, 0.0)
-                publish(stage)
-                self.ctl.mode.value = MODE_DAGGER
-                st.log("switching to DAgger: workers now roll out the learner and the expert labels its mistakes")
-            if stage == "dagger":
-                p = (it - cfg["bc_iters"]) / max(1, cfg["dagger_iters"])
-                self.ctl.beta.value = cfg["beta_start"] + (cfg["beta_end"] - cfg["beta_start"]) * p
-            self.drain(max_items=6)
-            if cfg.get("max_replay_ratio"):
-                # never reuse samples more than max_replay_ratio times on average: wait for fresh data
-                t_w = time.time()
-                while self.credit < bsz and not self.stop_requested:
-                    self.drain(max_items=8, timeout=0.25)
-                self.wait_s += time.time() - t_w
-                self.credit -= bsz
-            lr = lr_at(it)
-            for g in opt.param_groups:
-                g["lr"] = lr
-            batch = self.replay.sample(bsz)
-            model.train()
-            loss, parts = compute_loss(cmodel, batch, augment=True)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            gn = torch.nn.utils.clip_grad_norm_(params, cfg["grad_clip"])
-            opt.step()
-            with torch.no_grad():
-                d = min(cfg["ema"], (1 + it) / (10 + it))
-                torch._foreach_lerp_(ema_params, params, 1 - d)
-            if not compiled_ok:
-                compiled_ok = True
-                st.log(f"first training step done ({time.time() - t_log:.0f}s incl. compilation)")
-                t_log = time.time()
-                it_log = it + 1
-                continue
-            for k, v in parts.items():
-                acc[k] = acc.get(k, 0.0) + v.detach()
-            acc["loss"] = acc.get("loss", 0.0) + loss.detach()
-            acc["gn"] = acc.get("gn", 0.0) + gn.detach()
-            acc["n"] = acc.get("n", 0) + 1
-            if (it + 1) % cfg["publish_every"] == 0:
-                publish(stage)
-            if (it + 1) % 50 == 0:
-                now = time.time()
-                ips = (it + 1 - it_log) / max(1e-6, now - t_log)
-                n = acc.pop("n")
-                rec = {k: float(v) / n for k, v in acc.items()}
-                acc = {}
-                rec.update(iteration=it + 1, lr=lr, it_per_s=ips, samples_per_s=ips * bsz, time=now, stage=stage,
-                           buffer=self.replay.size, incoming=self.incoming_rate,
-                           data_wait=min(1.0, self.wait_s / max(1e-6, now - t_log)),
-                           beta=self.ctl.beta.value if stage == "dagger" else None)
-                ds = self.data_status()
-                rec["learner_success"] = ds["learner_success"]
-                if (it + 1) % 500 == 0 and self.val.size >= bsz:
-                    ema.eval()
-                    with torch.no_grad():
-                        vl = [compute_loss(ema, self.val.sample(bsz), augment=False) for _ in range(3)]
-                    rec["val_loss"] = float(sum(float(v[0]) for v in vl) / 3)
-                    rec["val_first_rad"] = float(sum(float(v[1]["first_rad"]) for v in vl) / 3)
-                    rec["val_aux_m"] = float(sum(float(v[1]["aux_m"]) for v in vl) / 3)
-                    self.latest_val = rec["val_loss"]
-                st.metric(rec)
-                st.status["latest"] = rec
-                st.status["iteration"] = it + 1
-                st.status["data"] = ds
-                lo = cfg["bc_iters"] if stage == "dagger" else 0
-                hi = total if stage == "dagger" else cfg["bc_iters"]
-                st.stage_progress((it + 1 - lo) / max(1, hi - lo))
-                remaining = (total - it - 1) / max(ips, 1e-3)
-                st.status["eta_s"] = remaining + 150
-                st.write()
-                t_log, it_log = now, it + 1
-                self.wait_s = 0.0
-                if (it + 1) % 1000 == 0:
-                    st.log(f"it {it + 1}/{total} loss {rec['loss']:.4f} act-err {rec['first_rad'] * 1000:.1f} mrad "
-                           f"target-err {rec['aux_m'] * 100:.1f} cm  {ips:.1f} it/s  buffer {self.replay.size:,}")
-                    self.check_workers()
-            if time.time() - t_last_ckpt > cfg["checkpoint_every_s"]:
-                save_checkpoint()
-                t_last_ckpt = time.time()
-        self.it = total
-        st.status["iteration"] = total
-        save_checkpoint()
-        publish("final")
-        final_v = self.version
-        st.log("training finished; scoring the final weights on the fixed evaluation scenes")
-
-        # ---------------------------------------------------------------- checkpoint selection
-        st.set_stage("final_eval")
-        st.status["message"] = "scoring the final weights before choosing the checkpoint to export"
-        self.ctl.mode.value = MODE_PAUSE  # data workers idle; the evaluator runs at full speed
-        t0 = time.time()
-        while final_v not in self.scores and time.time() - t0 < 900:
-            if self.stop_requested:
-                return self.finish_stopped(save_checkpoint)
-            self.drain(max_items=8, timeout=0.5)
-            st.write()
-            self.check_workers()
-        best_v = self.best_version()
-        chosen = best_v if best_v is not None else final_v
-        info = self.scores.get(chosen, {})
-        if chosen != final_v:
-            ema.load_state_dict(self.snapshots[chosen]["state"])
-            st.log(f"selected checkpoint from iteration {info.get('iteration')} (fixed-scene success "
-                   f"{info.get('score', 0):.0%}) over the final weights "
-                   f"({self.scores.get(final_v, {}).get('score', float('nan')):.0%})")
-        else:
-            st.log(f"keeping the final weights (fixed-scene success {info.get('score', float('nan')):.0%})")
-        st.status["selected"] = dict(version=chosen, final_version=final_v, **info)
-        publish("selected")
-        # ---------------------------------------------------------------- final evaluation
+    # ------------------------------------------------------------------ evaluation jobs
+    def run_eval(self, sizes: dict, tag: str, stage_progress: bool = True) -> list:
+        """Score the currently published weights on fixed episodes (both read-outs, same scenes).
+        Data workers and the evaluator all help; returns the results."""
+        from .workers import MODE_EVAL
+        prev_mode = self.ctl.mode.value
+        self.eval_results[tag] = []
         self.ctl.mode.value = MODE_EVAL
-        sizes = cfg["final_eval"]
-        # both read-outs of the same network on exactly the same episodes
-        jobs = [(s, i, c) for s, n in sizes.items() for i in range(n) for c in ("goal", "chunk")]
+        jobs = [(s, i, c, tag) for s, n in sizes.items() for i in range(n) for c in ("goal", "chunk")]
         for j in jobs:
             self.job_q.put(j)
         n_jobs = len(jobs)
-        st.log(f"final evaluation: {n_jobs} episodes ({sizes})")
         t0 = time.time()
-        while len(self.final_results) < n_jobs:
-            if self.stop_requested:
-                return self.finish_stopped(save_checkpoint)
-            self.drain(max_items=32, timeout=0.5)
-            st.stage_progress(len(self.final_results) / n_jobs)
-            done = len(self.final_results)
-            st.status["eta_s"] = (time.time() - t0) / max(done, 1) * (n_jobs - done) + 10 if done else None
-            st.status["final"] = self.summarise(partial=True)
-            st.write()
-            self.check_workers()
-        final = self.summarise(partial=False)
-        final["trained_on_all"] = bool(cfg.get("all_data"))
-        final["init_from"] = cfg.get("init_from") or None
-        st.status["final"] = final
-        (self.run_dir / "results.json").write_text(json.dumps(final, indent=2))
-        for c, suites in final["by_control"].items():
-            st.log(f"final results ({c} read-out): " + ", ".join(f"{s}: {v['success']:.1%}" for s, v in suites.items()))
+        k = 0
+        try:
+            while len(self.eval_results[tag]) < n_jobs:
+                self.drain(max_items=32, timeout=0.5)
+                done = len(self.eval_results[tag])
+                if stage_progress:
+                    self.st.stage_progress(done / n_jobs)
+                self.st.status["eta_s"] = (time.time() - t0) / max(done, 1) * (n_jobs - done) + 10 if done else None
+                self.st.status["eval_progress"] = dict(tag=tag, done=done, total=n_jobs)
+                self.st.write()
+                k += 1
+                if k % 4 == 0:
+                    self.check_control()
+                self.check_workers()
+        except Interrupt:
+            while True:  # drop the queued jobs so nothing runs them after resuming
+                try:
+                    self.job_q.get_nowait()
+                except queue.Empty:
+                    break
+            raise
+        finally:
+            self.st.status.pop("eval_progress", None)
+            self.ctl.mode.value = prev_mode
+        return self.eval_results[tag]
 
-        # ---------------------------------------------------------------- export
-        st.set_stage("export")
-        from ..model.runner import export_safetensors
-        MODELS_DIR.mkdir(exist_ok=True)
-        meta = dict(name="SO101-TinyVLA", capabilities=CAPABILITIES, run_id=self.run_dir.name, preset=cfg["preset"], vocab=tok.vocab,
-                    params=n_params, iterations=total, results=final, created=time.time(),
-                    selected_checkpoint=st.status.get("selected"),
-                    inputs=dict(global_camera="3x96x128 RGB", wrist_cameras="2 x 3x64x64 RGB",
-                                joints="12 (6 per arm)", text=f"up to {MAX_TOKENS} words"),
-                    outputs="10-step chunk of 12 joint targets (1 s @ 10 Hz)")
-        size16 = export_safetensors(ema, self.run_dir / "so101_tinyvla.safetensors", meta)
-        save_policy(self.run_dir / "so101_tinyvla_fp32.pt", ema, extra=dict(iteration=total, stage="final"))
-        size32 = (self.run_dir / "so101_tinyvla_fp32.pt").stat().st_size
-        # models/ always holds the best model trained so far (a short test run never replaces a better one).
-        # Deployment score: 0.6 x seen + 0.2 x each extra suite (best read-out).
-        def deploy_score(res):
-            su = (res or {}).get("suites") or {}
-            seen = su.get("seen", {}).get("success")
-            if seen is None:
-                return -1.0
-            return 0.5 * seen + 0.15 * su.get("unseen_phrasing", {}).get("success", seen) + \
-                0.15 * su.get("unseen_objects", {}).get("success", seen) + \
-                0.2 * su.get("new_looks", {}).get("success", seen)
-        new_score = deploy_score(final)
-        old_meta = MODELS_DIR / "so101_tinyvla.json"
-        old_score = -1.0
-        if old_meta.exists():
-            try:
-                old_score = deploy_score(json.loads(old_meta.read_text()).get("results"))
-            except Exception:
-                old_score = -1.0
-        old_caps = ""
-        if old_meta.exists():
-            try:
-                old_caps = json.loads(old_meta.read_text()).get("capabilities", "")
-            except Exception:
-                pass
-        # a model with more skills replaces a reach-only one, but only if it is genuinely trained
-        upgraded = old_caps != CAPABILITIES and cfg["preset"] != "smoke" and new_score >= 0.5
-        promoted = upgraded or (new_score >= old_score and old_caps == CAPABILITIES)
-        if upgraded and old_meta.exists():
-            arch = MODELS_DIR / "archive" / (old_caps or "reach_only")
-            arch.mkdir(parents=True, exist_ok=True)
-            for f in MODELS_DIR.glob("so101_tinyvla*"):
-                if f.is_file():
-                    f.replace(arch / f.name)
-            st.log(f"archived the previous model ({old_caps or 'reach only'}) to {arch}")
-        st.log(f"deployment score {new_score:.3f} vs current models/ {old_score:.3f}")
-        if promoted:
-            export_safetensors(ema, MODELS_DIR / "so101_tinyvla.safetensors", meta)
-            save_policy(MODELS_DIR / "so101_tinyvla_fp32.pt", ema, extra=dict(iteration=total, stage="final"))
-            st.log(f"exported {MODELS_DIR / 'so101_tinyvla.safetensors'} ({size16 / 1e6:.2f} MB fp16)")
-        else:
-            st.log(f"kept the existing models/so101_tinyvla.safetensors (score {old_score:.3f} > this run's "
-                   f"{new_score:.3f}); this run's model is in {self.run_dir.name}/")
-        st.status["export"] = dict(path=str((MODELS_DIR if promoted else self.run_dir) / "so101_tinyvla.safetensors"),
-                                   size_fp16_bytes=size16, size_fp32_bytes=size32, params=n_params, promoted=promoted)
-        self.stop_workers()
-        st.set_stage("export", 1.0)
-        for s in st.status["stages"]:
-            s["status"], s["progress"] = "done", 1.0
-        st.status["progress"] = 1.0
-        st.status["state"] = "done"
-        st.status["stage"] = "done"
-        st.status["eta_s"] = 0
-        st.status["finished"] = time.time()
-        st.log("pipeline complete")
-        st.write(force=True)
-
-    def summarise(self, partial: bool) -> dict:
-        res = self.final_results
+    def summarise(self, res: list, partial: bool = False) -> dict:
         out = dict(episodes=len(res), partial=partial, by_control={}, groups={}, suites={})
         for c in ("goal", "chunk"):
             rc = [x for x in res if x.get("control", "goal") == c]
@@ -773,7 +577,6 @@ class Pipeline:
             out["groups"][c] = {g: dict(n=len([x for x in seen if x["group"] == g]),
                                         success=float(np.mean([x["success"] for x in seen if x["group"] == g])))
                                 for g in sorted({x["group"] for x in seen})}
-        # headline: the better read-out on the seen suite
         best = None
         for c, suites in out["by_control"].items():
             if "seen" in suites and (best is None or suites["seen"]["success"] > out["by_control"][best]["seen"]["success"]):
@@ -787,15 +590,623 @@ class Pipeline:
         out["failures"] = fails[:25]
         return out
 
-    def finish_stopped(self, save_checkpoint):
-        self.st.log("stop requested: saving checkpoint")
+    # ------------------------------------------------------------------ model files
+    def _meta(self, results: dict | None, extra: dict | None = None) -> dict:
+        from ..lang.grammar import MAX_TOKENS
+        meta = dict(name="SO101-TinyVLA", capabilities=CAPABILITIES, run_id=self.run_dir.name, preset=self.cfg["preset"],
+                    vocab=self.tok.vocab, params=self.n_params, iterations=self.it, results=results, created=time.time(),
+                    inputs=dict(global_camera="3x96x128 RGB", wrist_cameras="2 x 3x64x64 RGB",
+                                joints="12 (6 per arm)", text=f"up to {MAX_TOKENS} words"),
+                    outputs="10-step chunk of 12 joint targets (1 s @ 10 Hz) + intent + object/destination/size")
+        meta.update(extra or {})
+        return meta
+
+    def export_to(self, folder: Path, ema, meta: dict) -> int:
+        from ..model.runner import export_safetensors, save_policy
+        folder.mkdir(parents=True, exist_ok=True)
+        size16 = export_safetensors(ema, folder / "so101_tinyvla.safetensors", meta)
+        save_policy(folder / "so101_tinyvla_fp32.pt", ema, extra=dict(iteration=self.it, stage=meta.get("stage", "export")))
+        return size16
+
+    def deployed(self) -> tuple[str, float, float]:
+        """(capabilities, deploy score, round score) of the model in models/."""
+        p = MODELS_DIR / "so101_tinyvla.json"
+        if not p.exists():
+            return "", -1.0, -1.0
         try:
-            save_checkpoint()
+            m = json.loads(p.read_text())
+        except Exception:
+            return "", -1.0, -1.0
+        rs = m.get("round_score")
+        return m.get("capabilities", ""), deploy_score(m.get("results")), \
+            float(rs) if rs is not None else round_score(m.get("results"))
+
+    def promote(self, ema, meta: dict, score: float, kind: str) -> bool:
+        """Copy the model to models/ if it is better than the deployed one. kind: 'deploy' compares
+        full final evaluations, 'round' compares round scores. A model with more skills replaces one
+        with fewer only once it is genuinely trained (score >= 0.5)."""
+        if self.cfg["preset"] == "smoke":
+            return False
+        caps, old_deploy, old_round = self.deployed()
+        old = old_deploy if kind == "deploy" else old_round
+        upgrade = caps != CAPABILITIES and score >= 0.5
+        better = caps == CAPABILITIES and score > old
+        if not (upgrade or better):
+            return False
+        MODELS_DIR.mkdir(exist_ok=True)
+        if upgrade and (MODELS_DIR / "so101_tinyvla.json").exists():
+            arch = MODELS_DIR / "archive" / (caps or "reach_only")
+            arch.mkdir(parents=True, exist_ok=True)
+            for f in MODELS_DIR.glob("so101_tinyvla*"):
+                if f.is_file():
+                    f.replace(arch / f.name)
+            self.st.log(f"archived the previous model ({caps or 'reach only'}) to {arch}")
+        self.export_to(MODELS_DIR, ema, meta)
+        self.st.log(f"promoted to models/ ({kind} score {score:.3f} vs {old:.3f} of the previous model)")
+        return True
+
+    # ------------------------------------------------------------------ main
+    def run(self):
+        try:
+            self._run()
+        except Interrupt as e:
+            self.pause(e.action)
+
+    def _run(self):
+        import torch
+        cfg = self.cfg
+        st = self.st
+        st.status["state"] = "running"
+        st.set_stage("setup")
+        st.log(f"run {self.run_dir.name}: preset={cfg['preset']} resume={self.resume}")
+        self.control_path.unlink(missing_ok=True)
+        torch.set_num_threads(1)
+        torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        dev = torch.device("cuda")
+        self.dev = dev
+        total_gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+        # GPU budget: the trainer's allocator is capped; the remaining ~1.6 GB of the 8 GB budget
+        # covers the CUDA context and the EGL rendering contexts of the workers/evaluator/UI.
+        frac = min(0.95, max(0.1, (GPU_BUDGET_GB - 1.6) / total_gb))
+        torch.cuda.set_per_process_memory_fraction(frac, 0)
+        st.log(f"GPU budget {GPU_BUDGET_GB:.1f} GB of {total_gb:.1f} GB -> trainer allocator cap {frac * total_gb:.2f} GB")
+
+        from ..lang.grammar import MAX_TOKENS, Tokenizer
+        from ..model.policy import PolicyConfig, TinyVLA, count_params
+        from ..model.runner import (AUX_CENTER, AUX_SCALE, CHUNK_SCALE, images_to_tensor, q_to_tensor,
+                                    save_policy)
+        from ..sim.expert import CHUNK
+
+        self.tok = tok = Tokenizer()
+        (self.run_dir / "vocab.json").write_text(json.dumps(tok.vocab))
+        pcfg = PolicyConfig(vocab_size=len(tok), max_tokens=MAX_TOKENS, chunk=CHUNK)
+        model = TinyVLA(pcfg).to(dev)
+        ema = copy.deepcopy(model).eval()
+        for p in ema.parameters():
+            p.requires_grad_(False)
+        self.model, self.ema = model, ema
+        self.n_params = n_params = count_params(model)
+        st.status["model"] = dict(params=n_params, size_fp32_mb=round(n_params * 4 / 1e6, 2),
+                                  size_fp16_mb=round(n_params * 2 / 1e6, 2), config=pcfg.to_dict(), vocab=len(tok))
+        st.log(f"TinyVLA: {n_params:,} parameters ({n_params * 4 / 1e6:.2f} MB fp32, {n_params * 2 / 1e6:.2f} MB fp16)")
+        decay, no_decay = [], []
+        for n_, p in model.named_parameters():
+            (no_decay if p.dim() < 2 or "emb" in n_ or "pos" in n_ or "arm_q" in n_ else decay).append(p)
+        opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg["weight_decay"]},
+                                 {"params": no_decay, "weight_decay": 0.0}], lr=cfg["lr"], betas=(0.9, 0.98),
+                                fused=True)
+        self.opt = opt
+        ckpt_path = self.run_dir / "checkpoint.pt"
+        resumed_ck = self.resume and ckpt_path.exists()
+        if not resumed_ck:
+            self._init_weights(model, ema, pcfg)
+        if cfg.get("all_data"):
+            st.log("training on ALL phrasings and objects (held-out sets included) for deployment")
+        it0 = 0
+        ck = None
+        if resumed_ck:
+            ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            model.load_state_dict(ck["model"])
+            ema.load_state_dict(ck["ema"])
+            opt.load_state_dict(ck["opt"])
+            it0 = ck["iteration"]
+            self.version = ck.get("version", 0)
+            st.status["evals"] = ck.get("evals", [])
+            rs = ck.get("round_state") or {}
+            self.round = rs.get("round", 0)
+            self.round_start_it = rs.get("round_start_it", it0)
+            self.no_improve = rs.get("no_improve", 0)
+            self.finishing = rs.get("finishing", False)
+            st.status["rounds"] = rs.get("rounds", st.status.get("rounds", []))
+            st.status["best"] = rs.get("best", st.status.get("best"))
+            st.log(f"resumed from checkpoint at iteration {it0}" + (f" (round {self.round + 1})" if cfg.get("continuous") else ""))
+        self.it = it0
+        st.status["iteration"] = it0
+
+        # replay buffers on the GPU
+        bps = GPUReplay.bytes_per_sample(CHUNK, MAX_TOKENS)
+        cap = int(cfg["buffer_gb"] * 1e9 / bps)
+        self.replay = GPUReplay(cap, dev, CHUNK, MAX_TOKENS)
+        self.val = GPUReplay(min(4000, max(256, cap // 25)), dev, CHUNK, MAX_TOKENS)
+        restored = 0
+        rdir = self.run_dir / "replay"
+        if self.resume and (rdir / "meta.json").exists():
+            try:
+                restored = self.replay.load(rdir)
+                if (self.run_dir / "replay_val" / "meta.json").exists():
+                    self.val.load(self.run_dir / "replay_val")
+                st.log(f"restored the replay buffer: {restored:,} samples (no new warm-up needed)")
+            except Exception as e:
+                st.log(f"could not restore the replay buffer ({e}); collecting fresh data")
+                restored = 0
+            shutil.rmtree(rdir, ignore_errors=True)
+            shutil.rmtree(self.run_dir / "replay_val", ignore_errors=True)
+        self._load_real_data(cfg)
+        st.log(f"GPU replay buffer: {cap:,} samples ({cap * bps / 1e9:.2f} GB) + validation {self.val.cap:,}")
+        r = cfg.get("max_replay_ratio", 0)
+        self.credit = min(r * self.replay.size, r * self.replay.cap) * 0.25 if r else 0.0
+
+        self.chunk_scale = torch.as_tensor(CHUNK_SCALE, device=dev)
+        self.aux_c = torch.as_tensor(AUX_CENTER, device=dev)
+        self.aux_s = torch.as_tensor(AUX_SCALE, device=dev)
+        self.images_to_tensor, self.q_to_tensor, self.save_policy = images_to_tensor, q_to_tensor, save_policy
+        self.cmodel = model
+        if cfg["compile"]:
+            try:
+                self.cmodel = torch.compile(model)
+            except Exception as e:  # pragma: no cover
+                st.log(f"torch.compile unavailable ({e}); running eagerly")
+        self.pcfg_dict = pcfg.to_dict()
+        self.params = [p for p in model.parameters()]
+        self.ema_params = [p for p in ema.parameters()]
+
+        # ---------------------------------------------------------------- collect
+        self.start_workers()
+        if it0 > 0 and self.policy_path.exists():
+            self.ctl.version.value = self.version
+        if cfg.get("continuous"):
+            need = cfg["warmup_steps"] if not (self.resume and it0) else max(cfg["batch"] * 20, cfg["warmup_steps"] // 3)
+        else:
+            need = cfg["warmup_steps"] if not self.resume else min(cfg["warmup_steps"], max(cfg["batch"] * 20, cfg["warmup_steps"] // 2))
+        need = min(need, int(0.95 * self.replay.cap))
+        if self.replay.size < need:
+            self.collect(need)
+        if not self.policy_path.exists() or self.version < 0:
+            self.publish("start")
+        self.t_last_ckpt = time.time()
+        if cfg.get("continuous"):
+            self.run_rounds()
+        else:
+            self.run_fixed()
+
+    # ------------------------------------------------------------------ weights
+    def _init_weights(self, model, ema, pcfg) -> None:
+        import torch
+        cfg = self.cfg
+        src = cfg.get("init_from") or ""
+        if not src:
+            return
+        if src == "auto":
+            # continue from the best compatible model trained so far: the deployed one or the best
+            # round of an earlier "improve" run (same architecture and vocabulary)
+            cands = [MODELS_DIR] + sorted((p.parent for p in (MODELS_DIR.parent / "runs").glob("*/best/so101_tinyvla.json")
+                                           if p.parent.parent != self.run_dir), key=lambda d: d.stat().st_mtime)
+            best = None
+            for d in cands:
+                f, mp = d / "so101_tinyvla_fp32.pt", d / "so101_tinyvla.json"
+                if not f.exists() or not mp.exists():
+                    continue
+                try:
+                    meta = json.loads(mp.read_text())
+                    ck0 = torch.load(f, map_location="cpu", weights_only=False)
+                except Exception:
+                    continue
+                if ck0.get("config") != pcfg.to_dict() or meta.get("vocab") != self.tok.vocab:
+                    continue
+                sc = meta.get("round_score")
+                sc = float(sc) if sc is not None else round_score(meta.get("results"))
+                if best is None or sc > best[0]:
+                    best = (sc, d, ck0)
+            if best is None:
+                self.st.log("no compatible earlier model (architecture / vocabulary changed) - training from scratch")
+                return
+            model.load_state_dict(best[2]["state_dict"])
+            ema.load_state_dict(best[2]["state_dict"])
+            where = "models/" if best[1] == MODELS_DIR else f"{best[1].parent.name}/best"
+            self.st.log(f"continuing from the best earlier model ({where}, round score {best[0]:.1%})")
+            return
+        p = Path(src)
+        p = p if p.is_absolute() else ROOT / p
+        ck0 = torch.load(p, map_location="cpu", weights_only=False)
+        model.load_state_dict(ck0["state_dict"])
+        ema.load_state_dict(ck0["state_dict"])
+        self.st.log(f"initialised from {p.name} (fine-tuning)")
+
+    def publish(self, stage: str):
+        self.version += 1
+        self.save_policy(self.policy_path, self.ema, extra=dict(iteration=self.it, stage=stage, version=self.version))
+        self.ctl.version.value = self.version
+        self.snapshots[self.version] = dict(iteration=self.it, val_loss=self.latest_val,
+                                            state={k: v.detach().cpu().clone() for k, v in self.ema.state_dict().items()})
+        best = self.best_version()
+        for old in sorted(self.snapshots)[:-16]:
+            if old != best:
+                self.snapshots.pop(old, None)
+
+    def save_checkpoint(self):
+        import torch
+        ckpt_path = self.run_dir / "checkpoint.pt"
+        tmp = ckpt_path.with_suffix(".tmp")
+        rs = dict(round=self.round, round_start_it=self.round_start_it, no_improve=self.no_improve,
+                  finishing=self.finishing, rounds=self.st.status.get("rounds", []), best=self.st.status.get("best"))
+        torch.save(dict(model=self.model.state_dict(), ema=self.ema.state_dict(), opt=self.opt.state_dict(),
+                        iteration=self.it, version=self.version, cfg=self.cfg, evals=self.st.status["evals"][-200:],
+                        round_state=rs), tmp)
+        os.replace(tmp, ckpt_path)
+
+    def pause(self, action: str):
+        """Save everything so the run continues exactly here, keep a usable copy of the model, stop."""
+        st = self.st
+        st.log("saving and pausing: weights, optimiser and training state ...")
+        st.status["message"] = "saving everything so training can continue later ..."
+        st.write(force=True)
+        try:
+            if hasattr(self, "opt"):
+                self.save_checkpoint()
+            if getattr(self, "replay", None) is not None and self.replay.size > 0:
+                t0 = time.time()
+                nb = self.replay.save(self.run_dir / "replay")
+                if self.val is not None and self.val.size:
+                    self.val.save(self.run_dir / "replay_val")
+                st.log(f"replay buffer saved ({self.replay.size:,} samples, {nb / 1e9:.1f} GB, {time.time() - t0:.0f}s)")
+            if getattr(self, "ema", None) is not None and hasattr(self, "tok"):
+                self.export_to(self.run_dir / "paused", self.ema,
+                               self._meta(None, dict(stage="paused", paused_at=time.time())))
+                st.log(f"the model as of iteration {self.it:,} is saved in {self.run_dir.name}/paused/ "
+                       "(selectable in the test console)")
         except Exception as e:
-            self.st.log(f"checkpoint failed: {e}")
+            st.log(f"saving failed: {e}")
         self.stop_workers()
-        self.st.status["state"] = "stopped"
-        self.st.write(force=True)
+        st.status["iteration"] = self.it
+        st.status["state"] = "paused"
+        st.status["pauses"] = st.status.get("pauses", 0) + 1
+        st.status["eta_s"] = None
+        st.status["paused_at"] = time.time()
+        st.log("paused - press Continue to resume from here")
+        st.write(force=True)
+
+    # ------------------------------------------------------------------ training
+    def compute_loss(self, net, batch, augment):
+        import torch
+        cfg = self.cfg
+        imgs = self.images_to_tensor({k: batch[k] for k in ("global", "left", "right")}, self.dev, augment=augment)
+        qn = self.q_to_tensor(batch["q"], self.dev)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            out = net(imgs, qn, batch["tokens"])
+        pred = out["chunk"].float()
+        tgt = batch["chunk"] / self.chunk_scale
+        l_act = (pred - tgt).abs().mean()
+        l_aux = torch.nn.functional.smooth_l1_loss(out["aux"].float(), (batch["aux"] - self.aux_c) / self.aux_s)
+        l_mode = torch.nn.functional.cross_entropy(out["mode"].float().reshape(-1, N_MODES), batch["modes"].reshape(-1))
+        first = ((pred[:, 0] - tgt[:, 0]) * self.chunk_scale[0]).abs().mean()  # rad, first action
+        aux_err = ((out["aux"].float() * self.aux_s + self.aux_c) - batch["aux"])[..., :3].norm(dim=-1).mean()  # metres
+        loss = l_act + cfg["aux_weight"] * l_aux + cfg["mode_weight"] * l_mode
+        return loss, dict(l_act=l_act, l_aux=l_aux, l_mode=l_mode, first_rad=first, aux_m=aux_err)
+
+    def train_steps(self, n_iters: int, lr_fn, stage: str, progress_fn=None):
+        """Run n_iters training iterations (stops early on finish). Raises Interrupt on pause."""
+        import torch
+        cfg, st = self.cfg, self.st
+        bsz = cfg["batch"]
+        model, ema, opt = self.model, self.ema, self.opt
+        t_log, it_log = time.time(), self.it
+        acc: dict = {}
+        if not getattr(self, "_compiled_ok", False) and cfg["compile"]:
+            st.log("compiling the model for the GPU (one-time, about a minute)...")
+            st.write(force=True)
+        end = self.it + n_iters
+        while self.it < end:
+            if self.it % 25 == 0:
+                self.check_control()
+                if self.finishing:
+                    return
+            self.drain(max_items=6)
+            if cfg.get("max_replay_ratio"):
+                # never reuse samples more than max_replay_ratio times on average: wait for fresh data
+                t_w = time.time()
+                k = 0
+                while self.credit < bsz:
+                    self.drain(max_items=8, timeout=0.25)
+                    k += 1
+                    if k % 8 == 0:
+                        self.check_control()
+                        self.check_workers()
+                self.wait_s += time.time() - t_w
+                self.credit -= bsz
+            lr = lr_fn(self.it)
+            for g in opt.param_groups:
+                g["lr"] = lr
+            batch = self.replay.sample(bsz)
+            model.train()
+            loss, parts = self.compute_loss(self.cmodel, batch, augment=True)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            gn = torch.nn.utils.clip_grad_norm_(self.params, cfg["grad_clip"])
+            opt.step()
+            with torch.no_grad():
+                d = min(cfg["ema"], (1 + self.it) / (10 + self.it))
+                torch._foreach_lerp_(self.ema_params, self.params, 1 - d)
+            self.it += 1
+            if not getattr(self, "_compiled_ok", False):
+                self._compiled_ok = True
+                st.log(f"first training step done ({time.time() - t_log:.0f}s incl. compilation)")
+                t_log, it_log = time.time(), self.it
+                continue
+            for k_, v in parts.items():
+                acc[k_] = acc.get(k_, 0.0) + v.detach()
+            acc["loss"] = acc.get("loss", 0.0) + loss.detach()
+            acc["gn"] = acc.get("gn", 0.0) + gn.detach()
+            acc["n"] = acc.get("n", 0) + 1
+            if self.it % cfg["publish_every"] == 0:
+                self.publish(stage)
+            if self.it % 50 == 0 and acc.get("n"):
+                now = time.time()
+                ips = (self.it - it_log) / max(1e-6, now - t_log)
+                n = acc.pop("n")
+                rec = {k_: float(v) / n for k_, v in acc.items()}
+                acc = {}
+                rec.update(iteration=self.it, lr=lr, it_per_s=ips, samples_per_s=ips * bsz, time=now, stage=stage,
+                           buffer=self.replay.size, incoming=self.incoming_rate,
+                           data_wait=min(1.0, self.wait_s / max(1e-6, now - t_log)),
+                           beta=self.ctl.beta.value if stage in ("dagger", "rounds") else None,
+                           round=self.round + 1 if cfg.get("continuous") else None)
+                ds = self.data_status()
+                rec["learner_success"] = ds["learner_success"]
+                if self.it % 500 == 0 and self.val.size >= bsz:
+                    ema.eval()
+                    with torch.no_grad():
+                        vl = [self.compute_loss(ema, self.val.sample(bsz), augment=False) for _ in range(3)]
+                    rec["val_loss"] = float(sum(float(v[0]) for v in vl) / 3)
+                    rec["val_first_rad"] = float(sum(float(v[1]["first_rad"]) for v in vl) / 3)
+                    rec["val_aux_m"] = float(sum(float(v[1]["aux_m"]) for v in vl) / 3)
+                    self.latest_val = rec["val_loss"]
+                st.metric(rec)
+                st.status["latest"] = rec
+                st.status["iteration"] = self.it
+                st.status["data"] = ds
+                if progress_fn:
+                    progress_fn(ips)
+                st.write()
+                t_log, it_log = now, self.it
+                self.wait_s = 0.0
+                if self.it % 1000 == 0:
+                    st.log(f"it {self.it:,} loss {rec['loss']:.4f} act-err {rec['first_rad'] * 1000:.1f} mrad "
+                           f"target-err {rec['aux_m'] * 100:.1f} cm  {ips:.1f} it/s  buffer {self.replay.size:,}")
+                    self.check_workers()
+            if time.time() - self.t_last_ckpt > cfg["checkpoint_every_s"]:
+                self.save_checkpoint()
+                self.t_last_ckpt = time.time()
+
+    # ------------------------------------------------------------------ fixed presets
+    def run_fixed(self):
+        from .workers import MODE_DAGGER, MODE_PAUSE
+        cfg, st = self.cfg, self.st
+        total = cfg["total_iters"]
+
+        def lr_at(i):
+            if i < cfg["warmup_iters"]:
+                return cfg["lr"] * (i + 1) / cfg["warmup_iters"]
+            p = (i - cfg["warmup_iters"]) / max(1, total - cfg["warmup_iters"])
+            return cfg["min_lr"] + 0.5 * (cfg["lr"] - cfg["min_lr"]) * (1 + math.cos(math.pi * min(1.0, p)))
+
+        for stage, lo, hi in (("train_bc", 0, cfg["bc_iters"]), ("dagger", cfg["bc_iters"], total)):
+            if self.it >= hi or self.finishing or hi <= lo:
+                continue
+            st.set_stage(stage, (self.it - lo) / max(1, hi - lo))
+            if stage == "dagger":
+                self.publish(stage)
+                self.ctl.mode.value = MODE_DAGGER
+                st.log("DAgger: workers now roll out the learner and the expert labels its mistakes")
+
+            def prog(ips, lo=lo, hi=hi, stage=stage):
+                if stage == "dagger":
+                    p = (self.it - cfg["bc_iters"]) / max(1, cfg["dagger_iters"])
+                    self.ctl.beta.value = cfg["beta_start"] + (cfg["beta_end"] - cfg["beta_start"]) * p
+                st.stage_progress((self.it - lo) / max(1, hi - lo))
+                st.status["eta_s"] = (total - self.it) / max(ips, 1e-3) + 150
+            self.train_steps(hi - self.it, lr_at, stage, prog)
+        self.save_checkpoint()
+        self.publish("final")
+        final_v = self.version
+        st.log("training finished; scoring the final weights on the fixed evaluation scenes")
+
+        # ---------------------------------------------------------------- checkpoint selection
+        st.set_stage("final_eval")
+        st.status["message"] = "scoring the final weights before choosing the checkpoint to export"
+        self.ctl.mode.value = MODE_PAUSE  # data workers idle; the evaluator runs at full speed
+        t0 = time.time()
+        while final_v not in self.scores and time.time() - t0 < 900:
+            self.check_control()
+            self.drain(max_items=8, timeout=0.5)
+            st.write()
+            self.check_workers()
+        best_v = self.best_version()
+        chosen = best_v if best_v is not None else final_v
+        info = self.scores.get(chosen, {})
+        if chosen != final_v:
+            self.ema.load_state_dict(self.snapshots[chosen]["state"])
+            st.log(f"selected checkpoint from iteration {info.get('iteration')} (fixed-scene success "
+                   f"{info.get('score', 0):.0%}) over the final weights "
+                   f"({self.scores.get(final_v, {}).get('score', float('nan')):.0%})")
+        else:
+            st.log(f"keeping the final weights (fixed-scene success {info.get('score', float('nan')):.0%})")
+        st.status["selected"] = dict(version=chosen, final_version=final_v, **info)
+        self.publish("selected")
+        self.final_and_export()
+
+    # ------------------------------------------------------------------ "improve": rounds until better
+    def run_rounds(self):
+        from .workers import MODE_DAGGER, MODE_EXPERT
+        cfg, st = self.cfg, self.st
+        R = int(cfg["round_iters"])
+        target, patience, max_h = float(cfg["target"]), int(cfg["patience"]), float(cfg["max_hours"])
+        st.set_stage("rounds", 0.0)
+        st.log(f"training until better: rounds of {R:,} iterations, target score {target:.0%}, "
+               f"stop after {patience} rounds without improvement or {max_h:g} h")
+
+        def lr_round(i):
+            """Warm-up once, then a cosine cycle per round whose peak decays from round to round."""
+            if i < cfg["warmup_iters"]:
+                return cfg["lr"] * (i + 1) / cfg["warmup_iters"]
+            k = self.round
+            peak = max(cfg["lr_floor"], cfg["lr"] * cfg["lr_round_decay"] ** k)
+            p = (i - self.round_start_it) / max(1, R)
+            return cfg["min_lr"] + 0.5 * (peak - cfg["min_lr"]) * (1 + math.cos(math.pi * min(1.0, p)))
+
+        while not self.finishing:
+            k = self.round
+            if k < int(cfg.get("bc_rounds", 1)):
+                self.ctl.mode.value = MODE_EXPERT
+                self.ctl.beta.value = 1.0
+            else:
+                self.ctl.mode.value = MODE_DAGGER
+                self.ctl.beta.value = max(cfg["beta_end"], cfg["beta_start"] * 0.75 ** (k - int(cfg.get("bc_rounds", 1))))
+            st.status["round"] = dict(index=k + 1, start_it=self.round_start_it, iters=R,
+                                      mode="expert demos" if self.ctl.mode.value == MODE_EXPERT else
+                                      f"DAgger (teacher drives {self.ctl.beta.value:.0%})")
+            st.log(f"round {k + 1}: {st.status['round']['mode']}")
+
+            def prog(ips):
+                done = (self.it - self.round_start_it) / R
+                best = (st.status.get("best") or {}).get("score", 0.0) or 0.0
+                hours = st.status.get("active_seconds", 0.0) / 3600
+                st.stage_progress(min(0.99, max(best / target, hours / max_h)))
+                st.status["round"]["progress"] = round(min(1.0, done), 3)
+                st.status["eta_s"] = (self.round_start_it + R - self.it) / max(ips, 1e-3)
+            self.train_steps(self.round_start_it + R - self.it, lr_round, "rounds", prog)
+            if self.finishing:
+                break
+            # ---- score this round's weights
+            self.publish(f"round{k + 1}")
+            self.save_checkpoint()
+            st.log(f"round {k + 1} done at iteration {self.it:,}: scoring it on fixed scenes")
+            res = self.run_eval(dict(cfg["round_eval"]), tag=f"round{k + 1}", stage_progress=False)
+            summ = self.summarise(res)
+            score = round_score(summ)
+            rec = dict(round=k + 1, iteration=self.it, score=score, time=time.time(),
+                       hours=round(st.status.get("active_seconds", 0.0) / 3600, 2),
+                       seen=summ["suites"].get("seen", {}).get("success"),
+                       new_looks=summ["suites"].get("new_looks", {}).get("success"),
+                       goal=summ["by_control"].get("goal", {}).get("seen", {}).get("success"),
+                       chunk=summ["by_control"].get("chunk", {}).get("seen", {}).get("success"),
+                       best_control=summ.get("best_control"),
+                       groups={g: round(v["success"], 3) for g, v in summ["groups"].get(summ.get("best_control") or "goal", {}).items()})
+            with open(self.run_dir / "rounds.jsonl", "a") as f:
+                f.write(json.dumps(rec, default=float) + "\n")
+            st.status["rounds"] = (st.status.get("rounds") or []) + [rec]
+            best = st.status.get("best") or {}
+            improved = score > (best.get("score") if best.get("score") is not None else -1.0) + 1e-9
+            st.log(f"round {k + 1}: score {score:.1%} (seen {rec['seen']:.0%}, new looks "
+                   f"{(rec['new_looks'] or 0):.0%}; goal {rec['goal'] or 0:.0%} / end-to-end {rec['chunk'] or 0:.0%})"
+                   + (" - new best" if improved else f" - best is still round {best.get('round')} ({best.get('score', 0):.1%})"))
+            if improved:
+                self.no_improve = 0
+                st.status["best"] = dict(round=k + 1, iteration=self.it, score=score, seen=rec["seen"],
+                                         new_looks=rec["new_looks"], control=rec["best_control"])
+                meta = self._meta(summ, dict(stage=f"round{k + 1}", round_score=score, round=k + 1))
+                self.export_to(self.run_dir / "best", self.ema, meta)
+                (self.run_dir / "best" / "round.json").write_text(json.dumps(rec, default=float))
+                self.promote(self.ema, meta, score, "round")
+            else:
+                self.no_improve += 1
+            self.round += 1
+            self.round_start_it = self.it
+            self.save_checkpoint()
+            hours = st.status.get("active_seconds", 0.0) / 3600
+            if score >= target:
+                st.log(f"target reached ({score:.1%} >= {target:.0%})")
+                break
+            if self.no_improve >= patience:
+                st.log(f"no improvement for {patience} rounds - finishing")
+                break
+            if hours >= max_h:
+                st.log(f"time limit reached ({hours:.1f} h)")
+                break
+            if self.round >= int(cfg.get("max_rounds", 1000)):
+                break
+        self.finishing = True
+        self.save_checkpoint()
+        # ---- final evaluation of the best round
+        best_dir = self.run_dir / "best" / "so101_tinyvla_fp32.pt"
+        if best_dir.exists():
+            import torch
+            sd = torch.load(best_dir, map_location="cpu", weights_only=False)["state_dict"]
+            self.ema.load_state_dict(sd)
+            b = st.status.get("best") or {}
+            st.log(f"final evaluation of the best weights (round {b.get('round')}, score {b.get('score', 0):.1%})")
+        else:
+            st.log("final evaluation of the current weights (no round finished yet)")
+        self.publish("selected")
+        self.final_and_export()
+
+    # ------------------------------------------------------------------ final evaluation + export
+    def final_and_export(self):
+        cfg, st = self.cfg, self.st
+        st.set_stage("final_eval")
+        sizes = cfg["final_eval"]
+        st.log(f"final evaluation: {2 * sum(sizes.values())} episodes ({sizes})")
+        res = self.run_eval(sizes, tag="final")
+        final = self.summarise(res)
+        final["trained_on_all"] = bool(cfg.get("all_data"))
+        final["init_from"] = cfg.get("init_from") or None
+        st.status["final"] = final
+        (self.run_dir / "results.json").write_text(json.dumps(final, indent=2))
+        for c, suites in final["by_control"].items():
+            st.log(f"final results ({c} read-out): " + ", ".join(f"{s}: {v['success']:.1%}" for s, v in suites.items()))
+
+        st.set_stage("export")
+        MODELS_DIR.mkdir(exist_ok=True)
+        extra = dict(stage="final", selected_checkpoint=st.status.get("selected") or st.status.get("best"))
+        if cfg.get("continuous") and st.status.get("best"):
+            extra["round_score"] = st.status["best"].get("score")
+        meta = self._meta(final, extra)
+        size16 = self.export_to(self.run_dir, self.ema, meta)
+        size32 = (self.run_dir / "so101_tinyvla_fp32.pt").stat().st_size
+        new_score = deploy_score(final)
+        caps, old_score, _ = self.deployed()
+        st.log(f"deployment score {new_score:.3f} vs current models/ {old_score:.3f}")
+        if cfg.get("continuous"):
+            # rounds already promoted on their round score; refresh the deployed copy's full results
+            # if models/ holds this very model
+            try:
+                dm = json.loads((MODELS_DIR / "so101_tinyvla.json").read_text())
+            except Exception:
+                dm = {}
+            if dm.get("run_id") == self.run_dir.name:
+                self.export_to(MODELS_DIR, self.ema, meta)
+                promoted = True
+                st.log("updated models/ with the final evaluation of this run's best model")
+            else:
+                promoted = self.promote(self.ema, meta, new_score, "deploy")
+        else:
+            promoted = self.promote(self.ema, meta, new_score, "deploy")
+        if not promoted:
+            st.log(f"kept the existing models/so101_tinyvla.safetensors; this run's model is in {self.run_dir.name}/")
+        st.status["export"] = dict(path=str((MODELS_DIR if promoted else self.run_dir) / "so101_tinyvla.safetensors"),
+                                   size_fp16_bytes=size16, size_fp32_bytes=size32, params=self.n_params, promoted=promoted)
+        self.stop_workers()
+        st.set_stage("export", 1.0)
+        for s in st.status["stages"]:
+            s["status"], s["progress"] = "done", 1.0
+        st.status["progress"] = 1.0
+        st.status["state"] = "done"
+        st.status["stage"] = "done"
+        st.status["eta_s"] = 0
+        st.status["finished"] = time.time()
+        st.log("pipeline complete")
+        st.write(force=True)
 
 
 def main(argv=None):
@@ -809,6 +1220,11 @@ def main(argv=None):
     cfg_path = run_dir / "config.json"
     if args.resume and cfg_path.exists():
         cfg = json.loads(cfg_path.read_text())
+        overrides = dict(kv.split("=", 1) for kv in args.set)
+        for k, v in overrides.items():  # e.g. a new target / time limit when continuing
+            if k in cfg and not isinstance(cfg[k], dict):
+                cfg[k] = type(cfg[k])(v)
+        cfg_path.write_text(json.dumps(cfg, indent=2))
     else:
         overrides = dict(kv.split("=", 1) for kv in args.set)
         cfg = make_config(args.preset, **overrides)

@@ -36,13 +36,13 @@ class PolicyConfig:
     chunk: int = 10
     d_text: int = 64
     text_layers: int = 2
-    widths: tuple = (32, 64, 96)
+    widths: tuple = (32, 64, 128)
     heads: int = 2            # attention heads per arm and camera
     d_key: int = 32
     d_val: int = 32
-    d_hidden: int = 512
+    d_hidden: int = 768
     n_modes: int = 6
-    n_aux: int = 8
+    n_aux: int = 12
 
     def to_dict(self):
         d = asdict(self)

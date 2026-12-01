@@ -103,15 +103,16 @@ class RealWorld:
         i = ARMS.index(arm)
         g = float(self.q()[6 * i + 5])
         prev = self._prev_grip.get(arm, g)
+        from ..sim.skills import EMPTY_GRIP
         squeezing = self._cmd_grip[arm] < g - 0.2
-        if squeezing and 0.05 < g < 1.0 and abs(g - prev) < 0.05:
+        if squeezing and EMPTY_GRIP < g < 1.0 and abs(g - prev) < 0.05:
             self._latched[arm] = True
-        if not squeezing or g <= 0.05 or g >= 1.0:
+        if not squeezing or g <= EMPTY_GRIP or g >= 1.0:
             self._latched[arm] = False
         if not self._latched.get(arm, False):
             return False
         o = next(o for o in self.layout.objects if o.name == name)
-        return bool(np.hypot(*(o.pos[:2] - self.tcp(arm)[:2])) < 0.06)
+        return bool(np.hypot(*(o.pos[:2] - self.tcp(arm)[:2])) < o.kind.half_w + 0.035)
 
     def tick(self) -> None:
         q = self.q()

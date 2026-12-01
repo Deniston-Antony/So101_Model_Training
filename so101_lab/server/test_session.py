@@ -23,11 +23,26 @@ def available_models() -> list[dict]:
     if final.exists():
         out.append(dict(id="final", label="Exported model (models/so101_tinyvla.safetensors)", path=str(final),
                         mtime=final.stat().st_mtime))
-    runs = sorted((p for p in RUNS_DIR.glob("*/policy_latest.pt")), key=lambda p: p.stat().st_mtime, reverse=True)
-    for p in runs[:6]:
-        out.append(dict(id=f"run:{p.parent.name}", label=f"Latest weights of run {p.parent.name}", path=str(p),
-                        mtime=p.stat().st_mtime))
+    # per run: its best round ("improve"), the model saved when it was paused, its final export, its latest weights
+    kinds = (("best/so101_tinyvla_fp32.pt", "best", "Best so far of run {}"),
+             ("paused/so101_tinyvla_fp32.pt", "paused", "Paused model of run {}"),
+             ("so101_tinyvla_fp32.pt", "export", "Final model of run {}"),
+             ("policy_latest.pt", "run", "Latest weights of run {}"))
+    run_dirs = sorted((d for d in RUNS_DIR.iterdir() if d.is_dir() and (d / "status.json").exists()),
+                      key=lambda d: d.stat().st_mtime, reverse=True) if RUNS_DIR.exists() else []
+    for d in run_dirs[:6]:
+        for rel, kind, label in kinds:
+            p = d / rel
+            if p.exists():
+                out.append(dict(id=f"{kind}:{d.name}", label=label.format(d.name), path=str(p), mtime=p.stat().st_mtime))
     return out
+
+
+def _obj_info(o) -> dict:
+    """What the UI needs about an object (its abilities drive the suggested commands)."""
+    t = o.kind
+    return dict(name=o.name, color=o.color, shape=o.shape, x=round(float(o.pos[0]), 3), y=round(float(o.pos[1]), 3),
+                pushable=t.pushable, stackable=t.stackable, base=t.stack_base)
 
 
 class TestSession:
@@ -113,12 +128,11 @@ class TestSession:
         q = np.concatenate([HOME_Q, HOME_Q])
         self.env.reset(layout, q)
         self.env.set_markers()
-        objs = [dict(name=o.name, color=o.color, shape=o.shape, x=round(float(o.pos[0]), 3),
-                     y=round(float(o.pos[1]), 3)) for o in layout.objects]
+        objs = [_obj_info(o) for o in layout.objects]
         self._set(objects=objs, result=None, text=None, parsed=None)
         self._publish(None, dict(source="test", text=None, step=0))
         if self.viewer_hook:
-            self.viewer_hook(dict(type="scene", objects=[[o.name, *map(float, o.pos)] for o in layout.objects],
+            self.viewer_hook(dict(type="scene", objects=[[o.name, *map(float, o.pos), float(o.yaw)] for o in layout.objects],
                                   q=q.tolist()))
 
     def _publish(self, last: dict | None, meta: dict):
@@ -238,8 +252,7 @@ class TestSession:
         else:
             result.update(success=None, message=self._why_unscored(words))
         self.env.sync_layout()
-        objs = [dict(name=o.name, color=o.color, shape=o.shape, x=round(float(o.pos[0]), 3),
-                     y=round(float(o.pos[1]), 3)) for o in self.env.layout.objects]
+        objs = [_obj_info(o) for o in self.env.layout.objects]
         self._set(objects=objs)
         hist = (self.snapshot().get("history") or [])[-19:] + [dict(text=text, controller=controller,
                                                                      success=result.get("success"))]

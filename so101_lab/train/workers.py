@@ -78,12 +78,13 @@ def run_eval_job(env, runner, job, rng, tok, policy_wrapper=None, on_step=None) 
 
 
 def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: str, all_data: bool = False,
-                randomize: float = 0.8, reach_share: float = 0.3, record_every: int = 2):
+                randomize: float = 0.8, reach_share: float = 0.3, record_every: int = 2,
+                approach_share: float = 0.25):
     try:
         _init_process(1, nice=5)
         from ..lang.grammar import Tokenizer
         from ..lang.tasks import MANIP_GROUPS, REACH_GROUPS, TaskSampler
-        from ..rollout import kinematic_samples, new_episode, run_episode
+        from ..rollout import kinematic_samples, manip_approach_samples, new_episode, run_episode
         from ..sim.env import BimanualEnv
 
         rng = np.random.default_rng(seed)
@@ -93,7 +94,8 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
         runner, version = None, -1
         policy_path = Path(policy_path)
         t_demo, t_dagger = 0.0, 0.0
-        n_reach, n_manip = 0, 0      # samples produced per category (keeps the data mix balanced)
+        n_reach, n_manip, n_appr = 0, 0, 0   # samples produced per category (keeps the data mix balanced)
+        APPROACH_GROUPS = ("pick", "pick_auto", "place", "stack", "push", "dual_pick")
         out_q.put(("hello", wid, os.getpid()))
         while not ctl.stop.is_set():
             mode = ctl.mode.value
@@ -120,8 +122,10 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
                 env.restore_appearance()
             # the share of reach samples is kept near `reach_share` (manipulation episodes give ~10x
             # more samples per episode than reach ones; without this, reaching would be forgotten)
-            reach = n_reach < reach_share * (n_reach + n_manip + 1)
-            group = _pick_group(rng, REACH_GROUPS if reach else MANIP_GROUPS)
+            tot = n_reach + n_manip + n_appr + 1
+            reach = n_reach < reach_share * tot
+            approach = not reach and n_appr < approach_share * tot and mode != MODE_DAGGER
+            group = _pick_group(rng, REACH_GROUPS if reach else APPROACH_GROUPS if approach else MANIP_GROUPS)
             try:
                 task, _ = new_episode(env, sampler, rng, group=group)
             except RuntimeError:
@@ -140,6 +144,13 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
                 if len(rec) == 0:
                     continue
                 kind = ("dagger_" + runner.control) if rec.policy_driven else "expert"
+            elif approach:
+                # approach phase without physics (objects at rest): many scenes per second
+                rec = manip_approach_samples(env, task, tokens, rng)
+                t_demo += time.time() - t0
+                kind = "approach"
+                if len(rec) == 0:
+                    continue
             elif task.manipulation:
                 # physics demo (contacts matter); half of them with small joint noise so the
                 # data also shows how the teacher recovers from errors (DART). Failed demos are dropped.
@@ -155,7 +166,9 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
                 kind = "kinematic"
                 if len(rec) == 0:
                     continue
-            if task.manipulation:
+            if kind == "approach":
+                n_appr += len(rec)
+            elif task.manipulation:
                 n_manip += len(rec)
             else:
                 n_reach += len(rec)

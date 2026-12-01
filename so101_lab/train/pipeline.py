@@ -361,7 +361,8 @@ class Pipeline:
         p = self.ctx.Process(target=data_worker, name=f"sim-worker-{i}",
                              args=(i, seed, self.out_q, self.job_q, self.ctl, str(self.policy_path),
                                    bool(self.cfg.get("all_data", False)), float(self.cfg.get("randomize", 0.8)),
-                                   float(self.cfg.get("reach_share", 0.3)), int(self.cfg.get("record_every", 2))),
+                                   float(self.cfg.get("reach_share", 0.3)), int(self.cfg.get("record_every", 2)),
+                                   float(self.cfg.get("approach_share", 0.25))),
                              daemon=True)
         p.start()
         self.procs[i] = p
@@ -417,7 +418,7 @@ class Pipeline:
             if kind == "episode":
                 _, wid, arrays, meta = msg
                 nsteps = len(arrays["q"])
-                if self.val is not None and meta.get("kind") in ("kinematic", "demo") and self.val.size < self.val.cap and np.random.rand() < 0.04:
+                if self.val is not None and meta.get("kind") in ("kinematic", "demo", "approach") and self.val.size < self.val.cap and np.random.rand() < 0.04:
                     self.val.add(arrays)
                 else:
                     self.replay.add(arrays)
@@ -481,6 +482,7 @@ class Pipeline:
                     expert_success=round(float(np.mean([m["success"] for m in exp])), 3) if exp else None,
                     recent_kinematic_share=round(len(kin) / max(1, len(self.ep_stats)), 2),
                     reach_sample_share=round(sum(m.get("n", 0) for m in self.ep_stats if not m.get("manip")) / n_steps, 2),
+                    approach_sample_share=round(sum(m.get("n", 0) for m in self.ep_stats if m.get("kind") == "approach") / n_steps, 2),
                     workers=sum(p.is_alive() for p in self.procs.values()), restarts=self.restarts,
                     buffer_gb=round(self.replay.cap * GPUReplay.bytes_per_sample() / 1e9, 2))
 

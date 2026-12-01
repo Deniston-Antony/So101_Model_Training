@@ -64,7 +64,8 @@ COMMON = dict(
     randomize=0.8,                         # share of training episodes with randomised looks (sim-to-real)
     real_data=False, real_repeat=4,        # mix in episodes recorded on the physical robot
     reach_share=0.3,                       # share of training samples from reaching tasks (the rest: manipulation)
-    record_every=2,                        # physics episodes: keep every 2nd step (more scenes per GB of replay)
+    record_every=3,                        # physics episodes: keep every 3rd step (more scenes per GB of replay)
+    approach_share=0.25,                   # share of approach-phase samples made without physics (many scenes)
     continuous=False,                      # "improve" preset: rounds until better (see train/pipeline.py)
     bc_iters=0, dagger_iters=0,
 )

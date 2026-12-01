@@ -266,3 +266,70 @@ def kinematic_samples(env: BimanualEnv, task: Task, tokens: np.ndarray, rng: np.
         rec.modes.append(modes)
     rec.success = True
     return rec
+
+
+def _arm_touches_object(env: BimanualEnv) -> bool:
+    """Any arm geom in contact with any object (after mj_forward)."""
+    objs = {env.h.slot_body[k] for k in range(len(env.layout.objects))}
+    arms = env.h.arm_body_ids["left"] | env.h.arm_body_ids["right"]
+    for i in range(env.data.ncon):
+        c = env.data.contact[i]
+        b1, b2 = env.model.geom_bodyid[c.geom1], env.model.geom_bodyid[c.geom2]
+        if (b1 in arms and b2 in objs) or (b2 in arms and b1 in objs):
+            return True
+    return False
+
+
+def manip_approach_samples(env: BimanualEnv, task: Task, tokens: np.ndarray, rng: np.random.Generator,
+                           n_samples: int = 8, noise: float = 0.04, p_noise: float = 0.5,
+                           max_path: int = 70) -> EpisodeRecord:
+    """Fast manipulation data for the approach phase: until a finger touches the object, nothing
+    moves but the arms, so the teacher's path can be computed without physics (each state set
+    directly) and only a few states per scene are rendered - many more scenes per second than
+    physics episodes. The path stops before any contact or before the jaw starts to close; some
+    states are perturbed (DART) and relabelled by the teacher. Valid for the same reason as
+    kinematic_samples: the teacher is a state-feedback law and objects are at rest."""
+    expert = TaskExpert(task, env.kin)
+    tcp_start = {a: env.tcp(a) for a in ARMS}
+    q = env.q()
+    path = []
+    manip_idx = [i for i, a in enumerate(ARMS) if task.goals[a].mode in ("pick", "place", "push")]
+    for _ in range(max_path):
+        env.set_q(q)
+        if env.table_contact() or _arm_touches_object(env):
+            break
+        label, modes, aux = expert.label(env, q, tcp_start)
+        path.append(q.copy())
+        nxt = label[0]
+        if any(nxt[6 * i + 5] < q[6 * i + 5] - 0.05 and q[6 * i + 5] > 1.0 for i in manip_idx):
+            break  # the jaw starts closing on the object: contact physics from here on
+        if np.abs(nxt - q).max() < 1e-3:
+            break
+        q = nxt
+    rec = EpisodeRecord(task.text, task.group, task.heldout)
+    if len(path) < 2:
+        return rec
+    k = min(n_samples, len(path))
+    w = np.ones(len(path))
+    w[2 * len(path) // 3:] = 2.0  # fine positioning near the object gets more samples
+    idx = np.sort(rng.choice(len(path), size=k, replace=False, p=w / w.sum()))
+    for i in idx:
+        qs = path[i].copy()
+        if rng.random() < p_noise:
+            for j in range(2):
+                qs[6 * j:6 * j + 5] += rng.normal(0, noise, 5)
+        qs = env.clip_q(qs)
+        env.set_q(qs)
+        if env.table_contact() or _arm_touches_object(env):
+            continue
+        obs = env.observe()
+        q_now = obs["q"]
+        label, modes, aux = expert.label(env, q_now, tcp_start)
+        for c in ("global", "left", "right"):
+            rec.images[c].append(obs[c])
+        rec.q.append(q_now)
+        rec.chunk.append(label - q_now[None, :])
+        rec.aux_target.append(aux)
+        rec.modes.append(modes)
+    rec.success = True
+    return rec

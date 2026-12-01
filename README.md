@@ -392,8 +392,9 @@ faster data, balanced mix). Round scores (0.7 × seen + 0.3 × new looks, both r
 | 2 | 30k | 50.0 % | 50 % | 50 % | promoted to `models/` (replaced the reach-only model, archived in `models/archive/`) |
 | 3 | 45k | 58.5 % | 60 % | 54 % | first DAgger round; two-arm pick 100 %, push 50 % |
 | 4 | 60k | 52.7 % | 52 % | 54 % | within evaluation noise of round 3 (48 + 24 episodes then; now 96 + 48) |
+| 5 | 75k | 64.1 % | 66 % | 60 % | destination kept by the read-out: hand-over 50 %, push 71 %, pick 80 %, two-arm 71-75 % |
 
-The run keeps going (target 90 %, 12 h limit). Remaining weak spots after round 4: place, hand-over
-and push. Diagnosis: the network knows *what* to do (intent ~99 % right, object size within 1.5 mm) but
+The run keeps going (target 90 %, 12 h limit). The weakest family after round 5 is place: objects
+end 2-4 cm from the spot, just around the 3 cm success radius. Diagnosis: the network knows *what* to do (intent ~99 % right, object size within 1.5 mm) but
 places objects ~2 cm off on fresh scenes (the goal read-out tolerates ~1 cm). Fresh-scene error falls
 round by round (validation object error 3.2 cm → 2.0 cm in rounds 2-3 after the approach samples were added).

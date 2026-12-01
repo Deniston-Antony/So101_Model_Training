@@ -171,7 +171,7 @@ class PolicyRunner:
             elif mode == 0:        # reach the predicted 3-D target
                 p = aux[:3]
                 prev = self._tgt.get(arm)
-                p = p if prev is None else self.smooth * prev + (1 - self.smooth) * p
+                p = p if prev is None or len(prev) != 3 else self.smooth * prev + (1 - self.smooth) * p
                 self._tgt[arm] = p
                 qg, err, _ = self.kin.solve(arm, p, q[s])
                 if qg is None:

@@ -720,8 +720,9 @@ class Pipeline:
                 old_caps = json.loads(old_meta.read_text()).get("capabilities", "")
             except Exception:
                 pass
-        upgraded = old_caps != CAPABILITIES  # a model with more skills replaces a reach-only one
-        promoted = upgraded or new_score >= old_score
+        # a model with more skills replaces a reach-only one, but only if it is genuinely trained
+        upgraded = old_caps != CAPABILITIES and cfg["preset"] != "smoke" and new_score >= 0.5
+        promoted = upgraded or (new_score >= old_score and old_caps == CAPABILITIES)
         if upgraded and old_meta.exists():
             arch = MODELS_DIR / "archive" / (old_caps or "reach_only")
             arch.mkdir(parents=True, exist_ok=True)

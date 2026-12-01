@@ -23,12 +23,12 @@ PRESETS = {
     "smoke": dict(workers=2, warmup_steps=1500, bc_iters=300, dagger_iters=200, buffer_gb=0.25,
                   batch=64, eval_every=150, periodic_eval=4, final_eval=dict(seen=8, unseen_phrasing=4,
                                                                              unseen_objects=4, new_looks=4)),
-    "quick": dict(workers=3, warmup_steps=15000, bc_iters=8000, dagger_iters=3000, buffer_gb=2.0,
-                  batch=256, eval_every=2000, periodic_eval=12, final_eval=EVAL4(64)),
-    "standard": dict(workers=3, warmup_steps=60000, bc_iters=80000, dagger_iters=25000, buffer_gb=4.0,
-                     batch=256, eval_every=5000, periodic_eval=16, final_eval=EVAL4(240)),
-    "full": dict(workers=3, warmup_steps=80000, bc_iters=140000, dagger_iters=40000, buffer_gb=4.0,
-                 batch=256, eval_every=8000, periodic_eval=20, final_eval=EVAL4(320)),
+    "quick": dict(workers=3, warmup_steps=12000, bc_iters=8000, dagger_iters=2000, buffer_gb=2.0,
+                  batch=256, eval_every=2000, periodic_eval=12, final_eval=EVAL4(48)),
+    "standard": dict(workers=3, warmup_steps=50000, bc_iters=55000, dagger_iters=15000, buffer_gb=4.0,
+                     batch=256, eval_every=5000, periodic_eval=16, final_eval=EVAL4(160)),
+    "full": dict(workers=3, warmup_steps=60000, bc_iters=110000, dagger_iters=30000, buffer_gb=4.0,
+                 batch=256, eval_every=8000, periodic_eval=20, final_eval=EVAL4(240)),
     # deployment fine-tune: start from the exported model, train on ALL phrasings and objects
     "finetune": dict(workers=3, warmup_steps=40000, bc_iters=20000, dagger_iters=6000, buffer_gb=4.0,
                      batch=256, eval_every=4000, periodic_eval=16, lr=3e-4, min_lr=2e-5, warmup_iters=200,
@@ -45,7 +45,8 @@ COMMON = dict(
     lr=1e-3, min_lr=5e-5, weight_decay=1e-4, warmup_iters=500, ema=0.999, grad_clip=1.0,
     beta_start=0.2, beta_end=0.0,          # DAgger: probability that the expert drives an episode
     aux_weight=0.5, mode_weight=0.1,
-    max_replay_ratio=16,                   # each sample is drawn at most ~16x on average (anti-overfitting)
+    max_replay_ratio=32,                   # each sample is drawn at most ~32x on average (anti-overfitting;
+                                           # manipulation demos need physics, so data is dearer than before)
     publish_every=500,                     # iterations between pushing weights to workers
     checkpoint_every_s=180,
     compile=True,

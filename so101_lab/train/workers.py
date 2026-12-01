@@ -115,7 +115,7 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
                 # physics demo (contacts matter); half of them with small joint noise so the
                 # data also shows how the teacher recovers from errors (DART). Failed demos are dropped.
                 rec = run_episode(env, task, tokens, rng=rng, noise=0.02 if rng.random() < 0.5 else 0.0,
-                                  record_every=2)
+                                  record_every=1)
                 t_kin += time.time() - t0
                 kind = "demo"
                 if not rec.success or len(rec) == 0:

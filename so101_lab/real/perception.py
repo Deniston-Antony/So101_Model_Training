@@ -143,21 +143,27 @@ def _components(mask: np.ndarray, min_pixels: int) -> list[np.ndarray]:
 
 
 def detect(img: np.ndarray, cam: CameraModel, colors: dict = COLORS, min_pixels: int = 12,
-           plane_z: float = OBJECT_TOP_Z) -> list[Detection]:
-    """All coloured objects visible in `img` (H, W, 3 uint8), largest blob per colour first."""
+           plane_z: float = OBJECT_TOP_Z, heights: dict | None = None) -> list[Detection]:
+    """All coloured objects visible in `img` (H, W, 3 uint8), largest blob per colour first.
+    heights: object height per colour (metres; default 4 cm). Pixels are intersected with a plane at
+    3/4 of the object's height, and the pull of the side faces towards the camera is corrected in
+    proportion to the height."""
     lab = classify(img, colors)
     names = list(colors)
     out = []
     for ci, name in enumerate(names):
+        h = (heights or {}).get(name)
+        pz = plane_z if h is None else 0.75 * h
+        k = 1.0 if h is None else h / 0.04
         for blob in _components(lab == ci, min_pixels):
             v, u = blob[:, 0].astype(float), blob[:, 1].astype(float)
-            pts = cam.to_plane(u, v, plane_z)[:, :2]
+            pts = cam.to_plane(u, v, pz)[:, :2]
             c = pts.mean(0)
             # footprint orientation: the blob mixes top + side faces; its principal axes still follow
-            # the cube's edges well enough for a grasp (fingers tolerate ~15 degrees)
+            # the object's edges well enough for a grasp (fingers tolerate ~15 degrees)
             yaw, area = _min_box_yaw(pts - c)
-            c = c + CENTRE_BIAS(cam, c)
-            out.append(Detection(name, np.array([c[0], c[1], 0.02]), yaw, len(pts), area))
+            c = c + k * CENTRE_BIAS(cam, c)
+            out.append(Detection(name, np.array([c[0], c[1], 0.02 if h is None else h / 2]), yaw, len(pts), area))
     out.sort(key=lambda d: -d.pixels)
     return out
 

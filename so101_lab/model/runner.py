@@ -188,6 +188,8 @@ class PolicyRunner:
                 from ..sim.skills import EMPTY_GRIP
                 prev = self._tgt.get(arm)
                 pts = aux[:6] if prev is None or len(prev) != 6 else self.smooth * prev + (1 - self.smooth) * aux[:6]
+                if prev is not None and len(prev) == 6 and self._squeeze.get(arm) and not self._latched.get(arm):
+                    pts = np.r_[prev[:3], pts[3:6]]  # fingers closing: hold the object estimate steady
                 self._tgt[arm] = pts
                 sym, psi = decode_grasp_yaw(aux[6:10])
                 half_w = float(np.clip(aux[10], 0.006, 0.06))

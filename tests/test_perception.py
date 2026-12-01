@@ -19,7 +19,7 @@ def main(n=25, w=320, h=240, randomize=False):
     env = BimanualEnv(render_policy=False)
     r = mujoco.Renderer(env.model, h, w)
     rng = np.random.default_rng(0)
-    errs, yaw_errs, missed, t_det, bias = [], [], 0, [], []
+    errs, yaw_errs, missed, t_det, bias, per_type = [], [], 0, [], [], {}
     for k in range(n):
         lay = sample_layout(rng, 3, 6, types=BLOB_TYPES)
         # one object per colour, as in real-world self-training
@@ -38,7 +38,8 @@ def main(n=25, w=320, h=240, randomize=False):
         img = r.render()
         cam = CameraModel.from_mujoco(env.model, env.data, cam_id, w, h)
         t0 = time.time()
-        det = detect_by_color(img, cam)
+        from so101_lab.sim.scene import OBJ_HEIGHT
+        det = detect_by_color(img, cam, heights={o.color: OBJ_HEIGHT[o.shape] for o in lay.objects})
         t_det.append(time.time() - t0)
         for o in lay.objects:
             d = det.get(o.color)
@@ -46,6 +47,7 @@ def main(n=25, w=320, h=240, randomize=False):
                 missed += 1
                 continue
             errs.append(np.hypot(*(d.pos[:2] - env.obj_pos(o.name)[:2])))
+            per_type.setdefault(o.shape, []).append(errs[-1] * 100)
             v = d.pos[:2] - cam.pos[:2]
             bias.append(float((env.obj_pos(o.name)[:2] - d.pos[:2]) @ (v / np.linalg.norm(v))))
             if o.shape == "cube":
@@ -56,6 +58,7 @@ def main(n=25, w=320, h=240, randomize=False):
           f"95th pct {np.percentile(errs, 95):.2f} cm, max {errs.max():.2f} cm; cube yaw error median "
           f"{np.median(yaw_errs):.1f} deg; {np.mean(t_det) * 1000:.0f} ms per image; "
           f"along-view bias {np.mean(bias) * 100:.2f} cm")
+    print("median error per object type (cm):", {k: round(float(np.median(v)), 2) for k, v in sorted(per_type.items())})
     return np.median(errs), missed
 
 

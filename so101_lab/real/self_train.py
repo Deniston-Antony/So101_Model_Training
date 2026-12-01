@@ -38,6 +38,7 @@ class RealWorld:
         self.kin = env.kin
         self.cam = cam
         self.shapes = shapes
+        self.heights = {c: OBJ_HEIGHT[s] for c, s in shapes.items() if s in OBJ_HEIGHT}
         self.image_fn = image_fn  # () -> high-resolution overview image (RGB uint8)
         self.layout = Layout()
         self.home_tcp = {a: env.kin.fk(a, HOME_Q)[0] for a in ARMS}
@@ -49,7 +50,7 @@ class RealWorld:
     # ---------------------------------------------------------------- perception
     def look(self) -> Layout:
         img = self.image_fn()
-        det = detect_by_color(img, self.cam)
+        det = detect_by_color(img, self.cam, heights=self.heights)
         objs = []
         for color, d in det.items():
             shape = self.shapes.get(color)
@@ -64,7 +65,7 @@ class RealWorld:
         """Update object poses during an episode; held objects follow the gripper (often occluded)."""
         seen = {}
         try:
-            det = detect_by_color(self.image_fn(), self.cam)
+            det = detect_by_color(self.image_fn(), self.cam, heights=self.heights)
             seen = {c: d for c, d in det.items()}
         except Exception:
             pass
@@ -76,6 +77,11 @@ class RealWorld:
                 o.pos = self.tcp(arm) + self._held_offset[o.name]
                 continue
             self._held_offset.pop(o.name, None)
+            # a gripper right at the object hides part of it from the camera and the blob centre
+            # shifts: keep the last estimate while a hand is there (the grasp needs a steady target)
+            if any(np.hypot(*(self.tcp(a)[:2] - o.pos[:2])) < o.kind.half_w + 0.05
+                   and self.tcp(a)[2] < o.pos[2] + o.half_h + 0.06 for a in ARMS):
+                continue
             d = seen.get(o.color)
             if d is not None and np.hypot(*(d.pos[:2] - o.pos[:2])) < 0.25:
                 o.pos = np.array([d.pos[0], d.pos[1], OBJ_HEIGHT[o.shape] / 2])

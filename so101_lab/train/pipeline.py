@@ -321,7 +321,7 @@ class Pipeline:
     def check_control(self) -> None:
         """Raise Interrupt('pause') or switch to finishing when the user asked for it."""
         if self.stop_requested:
-            raise Interrupt("pause")
+            raise Interrupt("system")   # SIGTERM: app/computer shutting down - resumes by itself later
         try:
             raw = self.control_path.read_text()
         except OSError:
@@ -874,10 +874,12 @@ class Pipeline:
         self.stop_workers()
         st.status["iteration"] = self.it
         st.status["state"] = "paused"
+        st.status["pause_reason"] = "user" if action == "pause" else "system"
         st.status["pauses"] = st.status.get("pauses", 0) + 1
         st.status["eta_s"] = None
         st.status["paused_at"] = time.time()
-        st.log("paused - press Continue to resume from here")
+        st.log("paused - press Continue to resume from here" if action == "pause" else
+               "stopped by the system - continues automatically when the app starts again")
         st.write(force=True)
 
     # ------------------------------------------------------------------ training

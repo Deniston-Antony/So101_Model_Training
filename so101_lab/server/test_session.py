@@ -113,6 +113,7 @@ class TestSession:
         if not match:
             raise ValueError(f"unknown model {model_id}")
         model, extra = load_policy(Path(match[0]["path"]), "cpu")
+        self._loaded = (model_id, match[0]["path"], Path(match[0]["path"]).stat().st_mtime)
         self.runner = PolicyRunner(model, "cpu", control="goal", kin=self.env.kin)
         n = sum(p.numel() for p in model.parameters())
         info = dict(id=model_id, label=match[0]["label"], params=n,
@@ -162,7 +163,21 @@ class TestSession:
                 return f"'{want}' matches several objects; name the colour and the shape."
         return "The referee could not read this command, so it is not scored."
 
+    def _refresh_model(self):
+        """The file behind the loaded model was replaced (e.g. a better training round was promoted
+        to models/ while the app runs): load the new weights before running the next command."""
+        ld = getattr(self, "_loaded", None)
+        if not ld:
+            return
+        try:
+            if Path(ld[1]).stat().st_mtime > ld[2] + 1e-6:
+                self._load(ld[0])
+        except (OSError, ValueError):
+            pass
+
     def _run_command(self, text: str, controller: str):
+        if controller != "expert":
+            self._refresh_model()
         controller = {"model": "goal"}.get(controller, controller)
         if controller not in ("goal", "chunk", "expert"):
             controller = "goal"

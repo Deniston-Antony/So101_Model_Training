@@ -74,6 +74,7 @@ class TrainingManager:
                             success=(final.get("suites") or {}).get("seen", {}).get("success") if final else None,
                             control=final.get("best_control") if final else None,
                             best_score=best.get("score"), rounds=len(st.get("rounds") or []),
+                            pause_reason=st.get("pause_reason"),
                             iteration=st.get("iteration"), hours=round((st.get("active_seconds") or 0) / 3600, 2)))
         return sorted(out, key=lambda r: r.get("started") or 0, reverse=True)
 
@@ -148,8 +149,10 @@ class TrainingManager:
             return True
 
     def auto_resume(self) -> str | None:
+        """After the app (or the computer) restarts: continue the latest run if it was interrupted or
+        stopped by the system - but never one the user paused on purpose."""
         for r in self.runs():
-            if r["state"] == "interrupted":
+            if r["state"] == "interrupted" or (r["state"] == "paused" and r.get("pause_reason") == "system"):
                 return self.resume(r["id"])
             if r["state"] in ("done", "failed", "stopped", "paused"):
                 return None

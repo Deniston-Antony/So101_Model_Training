@@ -92,9 +92,15 @@ words ──► embedding + 2-layer transformer ──► 2 "arm queries" (cross
               = "where is MY target in this image"   (shown live in the UI)
           ──► shared MLP head per arm (+ 12 joint positions)
               ├─ 10-step chunk of joint targets (1 s)   ← end-to-end read-out
-              ├─ 3-D target position of the arm         ← goal read-out (+ IK)
-              └─ intent: reach / home / hold
+              ├─ object point, destination point, grasp direction, object size   ← goal read-out
+              └─ intent: reach / home / hold / pick / place / push
 ```
+
+Since the manipulation rework the network is wider (CNN 32-64-128 channels, 768-unit heads): **1.68 M
+parameters, 3.4 MB as fp16**, still real-time on a CPU. The goal read-out runs the teacher's own skill
+controller on these predictions; it keeps the grasp offset while carrying and keeps a push's
+destination from the first steps (the network has no memory, and "8 cm further" refers to where the
+object *was*).
 
 The same network is evaluated with two read-outs:
 * **End-to-end joints:** execute the predicted joint chunks, using temporal ensembling of
@@ -181,7 +187,8 @@ The median final error is 0.4–0.9 mm. Every instruction type is at 100% except
 
 Resources while training, measured live by the UI: GPU at most **6.4 of 8 GB**
 (4 GB of it is the replay buffer), RAM at most **6.3 of 16 GB**, CPU at most 4 cores
-(enforced). The model is **668,850 parameters = 1.34 MB** as fp16. CPU inference takes
+(enforced). The reach-only model of this section had **668,850 parameters = 1.34 MB** as fp16 (the
+current manipulation model: 1.68 M = 3.4 MB, see the end of this file). CPU inference takes
 about 6 ms per step, so one CPU thread handles the 10 Hz loop.
 
 **How the method evolved** (same network throughout):
@@ -370,8 +377,23 @@ Through the running app: `./so101.sh train improve`, `curl -X POST localhost:810
 * MuJoCo 3.5 (Apache-2.0), PyTorch 2.7, FastAPI.
 * Chart colours follow a validated colour-blind-safe categorical palette, checked for both light and dark mode.
 
-### Manipulation run results (2026-12-01, `standard` preset)
-First manipulation model (`runs/20261201-191357_standard`): goal read-out 16% seen / 11% unseen phrasing /
-7% unseen objects / 18% new looks; chunk read-out 27% / 25% / 18% / 30%. Deploy score 0.259, so it was
-**not** promoted; `models/` keeps the reach model (0.987). The teacher solves ~92%, so the gap is model
-capacity / training length, not the skills. Next: `./so101.sh train full`, then `finetune` repeatedly.
+### Manipulation results
+
+**First attempt** (`runs/20261201-191357_standard`, 4 cm shapes only): goal read-out 16 % seen, chunk read-out
+27 %. Reaching fell from 99 % to ~45 % because manipulation samples crowded it out of the replay buffer,
+and the trainer waited for data 30 % of the time (physics demos were slow). Not promoted.
+
+**Train until better** (`runs/20261201-224458_improve`, started 2026-12-01 22:45, everyday objects,
+faster data, balanced mix). Round scores (0.7 × seen + 0.3 × new looks, both read-outs, best one):
+
+| Round | Iterations | Score | Seen | New looks | Notes |
+|---|---|---|---|---|---|
+| 1 | 15k | 30.4 % | 29 % | 33 % | teacher demos; pick 50 %, home / table spots 100 % |
+| 2 | 30k | 50.0 % | 50 % | 50 % | promoted to `models/` (replaced the reach-only model, archived in `models/archive/`) |
+| 3 | 45k | 58.5 % | 60 % | 54 % | first DAgger round; two-arm pick 100 %, push 50 % |
+| 4 | 60k | 52.7 % | 52 % | 54 % | within evaluation noise of round 3 (48 + 24 episodes then; now 96 + 48) |
+
+The run keeps going (target 90 %, 12 h limit). Remaining weak spots after round 4: place, hand-over
+and push. Diagnosis: the network knows *what* to do (intent ~99 % right, object size within 1.5 mm) but
+places objects ~2 cm off on fresh scenes (the goal read-out tolerates ~1 cm). Fresh-scene error falls
+round by round (validation object error 3.2 cm → 2.0 cm in rounds 2-3 after the approach samples were added).

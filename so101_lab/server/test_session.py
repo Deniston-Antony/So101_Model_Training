@@ -148,6 +148,10 @@ class TestSession:
     def _why_unscored(self, words: list[str]) -> str:
         from ..lang import grammar as G
         from ..lang.parser import LAST_REASON
+        if LAST_REASON[0].startswith("middle:"):
+            name = LAST_REASON[0].split(":", 1)[1].replace("_", " ")
+            return (f"The {name} is in the middle of the table, so either arm could take it: say which one, "
+                    f"e.g. 'left arm, pick up the {name}'.")
         if LAST_REASON[0] == "cross":
             return ("That destination is on the other arm's side, which this arm cannot reach. "
                     "Hand the object over first (e.g. 'hand the red cube to the left arm'), then place it.")

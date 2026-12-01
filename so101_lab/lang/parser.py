@@ -193,7 +193,7 @@ def _manip(words, layout, mentions, arms_named) -> Task | None:
                                                      dest=np.array([x.pos[0], x.pos[1], 0.12])) for a, x in pair.items()})
     arm = arm_for(o.pos[1])
     if arm is None:
-        return None
+        return Task(" ".join(words), "middle:" + o.name, "", {})  # in the middle: which arm?
     return Task("", "pick", "", {arm: ArmGoal("pick", None, None, f"pick up {o.name.replace('_', ' ')}", obj=o.name, dest=lift)})
 
 

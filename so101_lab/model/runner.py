@@ -133,6 +133,8 @@ class PolicyRunner:
         self._prev_grip: dict = {}
         self._latched: dict = {}
         self._grasp_off: dict = {}
+        self._dest: dict = {}
+        self.lock_dest = True
         self._hold_q: dict = {}
 
     def reset(self):
@@ -144,6 +146,7 @@ class PolicyRunner:
         self._prev_grip = {}
         self._latched = {}
         self._grasp_off = {}
+        self._dest = {}
         self._hold_q = {}
 
     def _goal_action(self, obs: dict, res: dict) -> np.ndarray:
@@ -190,6 +193,24 @@ class PolicyRunner:
                 pts = aux[:6] if prev is None or len(prev) != 6 else self.smooth * prev + (1 - self.smooth) * aux[:6]
                 if prev is not None and len(prev) == 6 and self._squeeze.get(arm) and not self._latched.get(arm):
                     pts = np.r_[prev[:3], pts[3:6]]  # fingers closing: hold the object estimate steady
+                # The destination is fixed for the whole task but may stop being visible (the network has
+                # no memory): "push it 8 cm left" means from where it WAS - so a push keeps the average of
+                # its first 8 predictions; a place freezes its (smoothed) destination once the object is
+                # in the hand (the carried object and the arm then cover the view).
+                d_mode, d_buf, d_fix = self._dest.get(arm, (None, [], None)) if self.lock_dest else (mode, [], None)
+                if d_mode != mode:
+                    d_mode, d_buf, d_fix = mode, [], None
+                if self.lock_dest and d_fix is None:
+                    if mode == 5:
+                        d_buf.append(aux[3:6].copy())
+                        pts = np.r_[pts[:3], np.mean(d_buf, 0)]
+                        if len(d_buf) >= 8:
+                            d_fix = np.mean(d_buf, 0)
+                    elif self._latched.get(arm):
+                        d_fix = pts[3:6].copy()
+                elif self.lock_dest:
+                    pts = np.r_[pts[:3], d_fix]
+                self._dest[arm] = (d_mode, d_buf, d_fix)
                 self._tgt[arm] = pts
                 sym, psi = decode_grasp_yaw(aux[6:10])
                 half_w = float(np.clip(aux[10], 0.006, 0.06))

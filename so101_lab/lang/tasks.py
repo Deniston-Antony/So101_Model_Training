@@ -78,8 +78,9 @@ def location_target(loc: str) -> np.ndarray:
 
 
 def side_arm(y: float) -> str | None:
-    """The arm that should serve a target when the instruction names no arm."""
-    if abs(y) < 0.05:
+    """The arm that should serve a target when the instruction names no arm. Within 7 cm of the
+    centre line either arm could, so such targets need the arm named."""
+    if abs(y) < 0.07:
         return None
     return "left" if y > 0 else "right"
 

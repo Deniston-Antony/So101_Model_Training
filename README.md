@@ -327,7 +327,9 @@ then saves the weights, the optimiser, the round state, **the whole GPU replay b
 (`runs/<run>/replay/`, up to 4 GB) and a ready-to-use copy of the current model
 (`runs/<run>/paused/`, listed in the test console as "Paused model of run …"). Then it stops and
 frees the GPU and CPU. *Continue* reloads all of it and goes on at exactly the same iteration and
-round, with no new warm-up. Stopping the app or the computer (SIGTERM) does the same.
+round, with no new warm-up. Stopping the app or shutting down the computer saves the same way
+(SIGTERM; the unit allows 3 minutes, saving takes ~10-60 s), and such a run **continues by itself**
+when the app starts again. A run you paused yourself waits for *Continue*.
 
 ## 8. Files
 

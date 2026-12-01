@@ -390,7 +390,7 @@ class Pipeline:
             return
         self.ctl.stop.set()
         t0 = time.time()
-        while time.time() - t0 < 5:
+        while time.time() - t0 < 8:
             try:
                 self.out_q.get(timeout=0.1)  # unblock workers waiting on a full queue
             except Exception:
@@ -399,7 +399,7 @@ class Pipeline:
                 break
         for p in self.procs.values():
             if p.is_alive():
-                p.terminate()
+                p.kill()  # workers ignore SIGTERM while busy (see workers._on_term)
             p.join(timeout=2)
         for q in (getattr(self, "out_q", None), getattr(self, "job_q", None)):
             if q is not None:

@@ -29,7 +29,24 @@ class Control:
         self.stop = ctx.Event()
 
 
+_TERM = [False]
+
+
+def _on_term(signum, frame):
+    """SIGTERM (app / computer stopping) reaches every process at once. A worker must not die in
+    the middle of sending an episode (the trainer would block on the half-written message and never
+    save): it finishes the current episode and exits at the next loop check."""
+    _TERM[0] = True
+
+
+def _stopping(ctl) -> bool:
+    return _TERM[0] or ctl.stop.is_set()
+
+
 def _init_process(threads: int = 1, nice: int = 0):
+    import signal
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     os.environ.setdefault("MUJOCO_GL", "egl")
     if nice:
         try:
@@ -97,7 +114,7 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
         n_reach, n_manip, n_appr = 0, 0, 0   # samples produced per category (keeps the data mix balanced)
         APPROACH_GROUPS = ("pick", "pick_auto", "place", "stack", "push", "dual_pick")
         out_q.put(("hello", wid, os.getpid()))
-        while not ctl.stop.is_set():
+        while not _stopping(ctl):
             mode = ctl.mode.value
             if mode == MODE_PAUSE:
                 time.sleep(0.2)
@@ -239,7 +256,7 @@ def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir:
             def __call__(self, obs, tokens):
                 return self.r.act(obs, tokens, want_maps=True)[None, :]
 
-        while not ctl.stop.is_set():
+        while not _stopping(ctl):
             mode = ctl.mode.value
             if mode == MODE_EVAL:
                 # help with the final evaluation, still streaming the live view
@@ -278,7 +295,7 @@ def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir:
             aborted = False
             for i in range(n_seen):
                 for control in ("goal", "chunk"):
-                    if ctl.stop.is_set() or ctl.mode.value == MODE_EVAL or \
+                    if _stopping(ctl) or ctl.mode.value == MODE_EVAL or \
                             (ctl.mode.value == MODE_PAUSE and ctl.version.value != version):
                         aborted = True  # stop, final evaluation, or newer final weights to score first
                         break

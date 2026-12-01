@@ -41,7 +41,7 @@ case "${1:-help}" in
       --working-directory="$DIR" \
       -p MemoryMax=16G -p MemoryHigh=15G -p MemorySwapMax=0 \
       -p CPUQuota=400% -p CPUAffinity=0-3 \
-      -p Restart=on-failure -p RestartSec=3 \
+      -p Restart=on-failure -p RestartSec=3 -p TimeoutStopSec=180 \
       --setenv=MUJOCO_GL=egl \
       --setenv=SO101_GPU_BUDGET_GB=8 --setenv=SO101_RAM_BUDGET_GB=16 --setenv=SO101_CPUS=0,1,2,3 \
       --setenv=OMP_NUM_THREADS=1 --setenv=MKL_NUM_THREADS=1 --setenv=PYTHONUNBUFFERED=1 \

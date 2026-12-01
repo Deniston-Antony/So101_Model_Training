@@ -220,7 +220,7 @@ def create_app(auto_resume: bool = True) -> FastAPI:
         try:
             rid = mgr.auto_resume()
             if rid:
-                print(f"auto-resumed interrupted run {rid}", flush=True)
+                print(f"continued run {rid} (it was interrupted or stopped by the system)", flush=True)
         except Exception as e:
             print(f"auto-resume failed: {e}", flush=True)
 

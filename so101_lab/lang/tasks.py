@@ -15,20 +15,32 @@ from ..sim.kinematics import ArmKinematics
 from ..sim.scene import ARM_BASE, ARMS, MAT_X, MAT_Y
 from . import grammar as G
 
-MODES = ("reach", "home", "hold")
+MODES = ("reach", "home", "hold", "pick", "place", "push")
+MANIP_MODES = ("pick", "place", "push")
 
+REACH_GROUPS = ("obj_arm", "obj_auto", "rel", "rel_auto", "loc", "loc_auto", "home_arm", "home_both", "dual")
+MANIP_GROUPS = ("pick", "pick_auto", "place", "stack", "push", "give", "dual_pick")
 GROUP_WEIGHTS = {
-    "obj_arm": 0.19, "obj_auto": 0.09, "rel": 0.11, "rel_auto": 0.05, "loc": 0.06, "loc_auto": 0.04,
-    "home_arm": 0.05, "home_both": 0.03, "dual": 0.38,
+    # moving to places (fast kinematic demos) ...
+    "obj_arm": 0.07, "obj_auto": 0.03, "rel": 0.04, "rel_auto": 0.02, "loc": 0.03, "loc_auto": 0.02,
+    "home_arm": 0.02, "home_both": 0.01, "dual": 0.12,
+    # ... and manipulating objects (physics demos)
+    "pick": 0.12, "pick_auto": 0.05, "place": 0.15, "stack": 0.08, "push": 0.09, "give": 0.06, "dual_pick": 0.09,
 }
+MAX_STEPS = {"pick": 110, "pick_auto": 110, "place": 180, "stack": 180, "push": 150, "give": 270, "dual_pick": 130}
+HANDOVER_XY = np.array([0.24, 0.0])
 
 
 @dataclass
 class ArmGoal:
-    mode: str                          # reach | home | hold
+    mode: str                          # reach | home | hold | pick | place | push
     target: np.ndarray | None = None   # TCP target (world) for reach
     q_goal: np.ndarray | None = None   # joint goal (6,) for reach / home
     desc: str = ""
+    obj: str | None = None             # manipulated object (pick / place / push)
+    dest: np.ndarray | None = None     # where the object's centre must end (place / push)
+    base: str | None = None            # stack: the object underneath
+    receive_from: str | None = None    # hand-over: wait until this arm has put the object down
 
 
 @dataclass
@@ -38,6 +50,14 @@ class Task:
     template: str
     goals: dict[str, ArmGoal] = field(default_factory=dict)
     heldout: bool = False
+
+    @property
+    def manipulation(self) -> bool:
+        return any(g.mode in MANIP_MODES for g in self.goals.values())
+
+    @property
+    def max_steps(self) -> int:
+        return MAX_STEPS.get(self.group, 40)
 
     def summary(self) -> str:
         return "; ".join(f"{a}: {g.desc or g.mode}" for a, g in self.goals.items())
@@ -180,7 +200,7 @@ class TaskSampler:
                 task.heldout = self.heldout
                 for a in ARMS:
                     task.goals.setdefault(a, ArmGoal("hold", None, None, "stay"))
-                if self._other_arm_clear(task, qa):
+                if task.manipulation or self._other_arm_clear(task, qa):
                     return task
         return None
 
@@ -332,6 +352,187 @@ class TaskSampler:
         text = self.ph.fill(tpl, a1=self.ph.arm_phrase(first), a2=self.ph.arm_phrase(second),
                             g1=out[first][0], g2=out[second][0])
         return Task(text, "", tpl, g)
+
+
+    # ------------------------------------------------------------------ manipulation
+    def _reach(self, arm: str, p) -> bool:
+        if self.kin is None:
+            return True
+        q, _, pitch = self.kin.solve(arm, np.asarray(p, float), None, min_link_z=-1.0)
+        return q is not None and pitch > 55.0
+
+    def _graspable(self, layout, arm, o, qa) -> bool:
+        """Object can be grasped from above by `arm`, clear of neighbours and of the idle arm."""
+        if any(np.hypot(*(o.pos[:2] - x.pos[:2])) < 0.085 for x in layout.objects if x is not o):
+            return False
+        top = o.pos[2] + 0.02
+        return (self._reach(arm, [o.pos[0], o.pos[1], top + 0.055]) and
+                self._reach(arm, [o.pos[0] - 0.035, o.pos[1], o.pos[2] - 0.01]) and
+                self._reach(arm, [o.pos[0], o.pos[1] + (0.035 if arm == "right" else -0.035), o.pos[2] - 0.01]))
+
+    def _place_ok(self, layout, arm, o, dest, ignore=()) -> bool:
+        if not (MAT_X[0] + 0.03 <= dest[0] <= MAT_X[1] - 0.02 and MAT_Y[0] + 0.03 <= dest[1] <= MAT_Y[1] - 0.03):
+            return False
+        if np.hypot(*(dest[:2] - o.pos[:2])) < 0.06:
+            return False
+        if any(np.hypot(*(dest[:2] - x.pos[:2])) < 0.075 for x in layout.objects if x is not o and x.name not in ignore):
+            return False
+        return self._reach(arm, [dest[0], dest[1], dest[2] + 0.09]) and self._reach(arm, [dest[0], dest[1], dest[2] - 0.005])
+
+    def _manip_obj(self, layout, arm, qa, shapes=("cube", "ball", "cylinder"), used=()):
+        objs = [o for o in self._targetable(layout) if o.shape in shapes and o not in used]
+        self.rng.shuffle(objs)
+        for o in objs:
+            a = arm or side_arm(o.pos[1])
+            if a is None:
+                continue
+            if arm is not None and side_arm(o.pos[1]) not in (arm, None):
+                continue
+            if self._graspable(layout, a, o, qa):
+                return o, a
+        return None
+
+    @staticmethod
+    def _desc(o) -> str:
+        return o.name.replace("_", " ")
+
+    def _t_pick(self, layout, qa, auto=False):
+        r = self._manip_obj(layout, None if auto else self._pick_arm(), qa)
+        if r is None:
+            return None
+        o, arm = r
+        tpl = self.ph.template("pick_auto" if auto else "pick")
+        text = self.ph.fill(tpl, arm=self.ph.arm_phrase(arm), obj=self._ref(layout, o))
+        dest = np.array([o.pos[0], o.pos[1], 0.12])
+        return Task(text, "", tpl, {arm: ArmGoal("pick", None, None, f"pick up {self._desc(o)}", obj=o.name, dest=dest)})
+
+    def _t_pick_auto(self, layout, qa):
+        return self._t_pick(layout, qa, auto=True)
+
+    def _t_place(self, layout, qa):
+        explicit = self.rng.random() < 0.4
+        r = self._manip_obj(layout, self._pick_arm() if explicit else None, qa)
+        if r is None:
+            return None
+        o, arm = r
+        z = o.pos[2]
+        options = []
+        for loc, ((x, y), phrases, arms) in G.LOCATIONS.items():
+            if arm in arms:
+                options.append(("loc", loc, np.array([x, y, z]), phrases))
+        for x in layout.objects:
+            if x is o:
+                continue
+            for rel, ((dx, dy), phrases) in G.RELATIONS.items():
+                d = np.array([x.pos[0] + dx * G.RELATION_OFFSET, x.pos[1] + dy * G.RELATION_OFFSET, z])
+                options.append(("rel", (rel, x), d, phrases))
+        self.rng.shuffle(options)
+        for kind, what, dest, phrases in options:
+            if side_arm(dest[1]) not in (arm, None):
+                continue
+            if not self._place_ok(layout, arm, o, dest):
+                continue
+            if kind == "loc":
+                phrase = f"{self.ph.pick(G.DEST_LOC_PREP)} {self.ph.pick(phrases)}"
+                desc = f"{self._desc(o)} -> {what.replace('_', ' ')}"
+            else:
+                rel, x = what
+                phrase = f"{self.ph.pick(phrases)} the {self._ref(layout, x)}"
+                desc = f"{self._desc(o)} -> {rel.replace('_', ' ')} {self._desc(x)}"
+            tpl = self.ph.template("place")
+            if not explicit and "{arm}" in tpl:
+                tpl = self.ph.template("place")
+                if "{arm}" in tpl:
+                    return None
+            text = self.ph.fill(tpl, arm=self.ph.arm_phrase(arm), obj=self._ref(layout, o), dest=phrase)
+            return Task(text, "", tpl, {arm: ArmGoal("place", None, None, desc, obj=o.name, dest=dest)})
+        return None
+
+    def _t_stack(self, layout, qa):
+        r = self._manip_obj(layout, None, qa, shapes=("cube", "cylinder"))
+        if r is None:
+            return None
+        o, arm = r
+        bases = [x for x in layout.objects if x is not o and x.shape == "cube"]
+        self.rng.shuffle(bases)
+        for b in bases:
+            dest = np.array([b.pos[0], b.pos[1], b.pos[2] + 0.02 + o.pos[2]])
+            if side_arm(dest[1]) not in (arm, None):
+                continue
+            if np.hypot(*(dest[:2] - o.pos[:2])) < 0.06:
+                continue
+            if any(np.hypot(*(dest[:2] - x.pos[:2])) < 0.075 for x in layout.objects if x not in (o, b)):
+                continue
+            if not (self._reach(arm, [dest[0], dest[1], dest[2] + 0.09]) and self._reach(arm, dest)):
+                continue
+            tpl = self.ph.template("stack")
+            text = self.ph.fill(tpl, arm=self.ph.arm_phrase(arm), obj=self._ref(layout, o), obj2=self._ref(layout, b))
+            return Task(text, "", tpl, {arm: ArmGoal("place", None, None, f"stack {self._desc(o)} on {self._desc(b)}",
+                                                     obj=o.name, dest=dest, base=b.name)})
+        return None
+
+    def _t_push(self, layout, qa):
+        r = self._manip_obj(layout, None, qa, shapes=("cube", "cylinder"))
+        if r is None:
+            return None
+        o, arm = r
+        dirs = list(G.PUSH_DIRS)
+        self.rng.shuffle(dirs)
+        for dname in dirs:
+            (dx, dy), phrases = G.PUSH_DIRS[dname]
+            u = np.array([dx, dy])
+            dest = np.array([o.pos[0] + dx * G.PUSH_DISTANCE, o.pos[1] + dy * G.PUSH_DISTANCE, o.pos[2]])
+            if side_arm(dest[1]) not in (arm, None):
+                continue
+            if not self._place_ok(layout, arm, o, dest):
+                continue
+            behind = o.pos[:2] - u * 0.052
+            if any(np.hypot(*(behind - x.pos[:2])) < 0.05 for x in layout.objects if x is not o):
+                continue
+            if not (self._reach(arm, [behind[0], behind[1], 0.02]) and self._reach(arm, [dest[0], dest[1], 0.02])):
+                continue
+            tpl = self.ph.template("push")
+            text = self.ph.fill(tpl, arm=self.ph.arm_phrase(arm), obj=self._ref(layout, o), dir=self.ph.pick(phrases))
+            return Task(text, "", tpl, {arm: ArmGoal("push", None, None, f"push {self._desc(o)} {dname}",
+                                                     obj=o.name, dest=dest)})
+        return None
+
+    def _t_give(self, layout, qa):
+        r = self._manip_obj(layout, None, qa)
+        if r is None:
+            return None
+        o, giver = r
+        recv = "right" if giver == "left" else "left"
+        dest = np.array([HANDOVER_XY[0], HANDOVER_XY[1], o.pos[2]])
+        if not self._place_ok(layout, giver, o, dest):
+            return None
+        if not (self._reach(recv, [dest[0], dest[1], dest[2] + 0.075]) and self._reach(recv, [dest[0] - 0.035, dest[1], 0.0])):
+            return None
+        tpl = self.ph.template("give")
+        text = self.ph.fill(tpl, arm=self.ph.arm_phrase(giver), a2=self.ph.arm_phrase(recv), obj=self._ref(layout, o))
+        lift = np.array([dest[0], dest[1], 0.12])
+        return Task(text, "", tpl, {
+            giver: ArmGoal("place", None, None, f"hand {self._desc(o)} over", obj=o.name, dest=dest),
+            recv: ArmGoal("pick", None, None, f"receive {self._desc(o)}", obj=o.name, dest=lift, receive_from=giver)})
+
+    def _t_dual_pick(self, layout, qa):
+        r1 = self._manip_obj(layout, "left", qa)
+        if r1 is None:
+            return None
+        r2 = self._manip_obj(layout, "right", qa, used=(r1[0],))
+        if r2 is None:
+            return None
+        o1, o2 = r1[0], r2[0]
+        if o1.pos[1] - o2.pos[1] < 0.12:
+            return None
+        first, second = ("left", "right") if self.rng.random() < 0.6 else ("right", "left")
+        objs = {"left": o1, "right": o2}
+        tpl = self.ph.template("dual_pick")
+        text = self.ph.fill(tpl, a1=self.ph.arm_phrase(first), a2=self.ph.arm_phrase(second),
+                            o1=self._ref(layout, objs[first]), o2=self._ref(layout, objs[second]))
+        return Task(text, "", tpl, {a: ArmGoal("pick", None, None, f"pick up {self._desc(objs[a])}", obj=objs[a].name,
+                                               dest=np.array([objs[a].pos[0], objs[a].pos[1], 0.12])) for a in ARMS})
+
 
 
 _POSE_LIBRARY: dict = {}

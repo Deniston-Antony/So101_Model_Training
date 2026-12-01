@@ -3,7 +3,8 @@
 Two simulated **SO-101** robot arms learn to follow **typed instructions** such as
 
 > *"move the left arm to the red cube and the right arm to the far right corner"*
-> *"hey robot, go just behind the green cylinder"* · *"both arms go home"*
+> *"pick up the red cube and put it in the far left corner"* · *"stack the green cylinder on the blue cube"*
+> *"push the yellow block to the left"* · *"hand the orange ball to the right arm"* · *"both arms go home"*
 
 using **three cameras**: one on each wrist and one global camera that sees both arms.
 The learned policy, **TinyVLA**, has about 0.67 M parameters (**1.3 MB** as fp16) and runs
@@ -206,6 +207,68 @@ about 6 ms per step, so one CPU thread handles the 10 Hz loop.
 * Also on the page: the compute budget, simulation data stats, the model card, the final
   evaluation, generated language examples, runs, and the log.
 
+## 7b. Manipulation, sim-to-real and the physical robot
+
+**What the robot can do** (one model, chosen by the instruction):
+
+| Family | Example | Success rule |
+|---|---|---|
+| reach / point / hover | *move the left arm to the red cube* | gripper within 3 cm of the target |
+| go home / stay still | *both arms go home* | within 3 cm of the rest pose / moved < 3 cm |
+| pick up | *grab the blue ball with the right arm* | object held and lifted > 5 cm |
+| put / place | *put the red cube to the left of the green ball* | object within 3 cm of the spot, released |
+| stack | *stack the green cylinder on the blue cube* | on top (±3 cm), released, base not moved |
+| push | *push the yellow block away* | object within 3 cm of 8 cm further along |
+| hand over | *hand the orange ball to the right arm* | the other arm ends up holding it, lifted |
+| two arms at once | *left arm grab the red cube, right arm grab the blue box* | both lifted |
+
+**How it works.** Objects are real rigid bodies. The SO-101 jaws got thin contact pads, because
+MuJoCo collides meshes as convex hulls, which fill the space between curved fingers. Grip force is
+capped near the real STS3215's. `sim/skills.py` holds one state-feedback controller for pick,
+place, stack, push and hand-over. The scripted teacher runs it on the true physics state. The
+network's **goal read-out** runs the very same controller on the network's own predictions: intent,
+object point, destination point and cube angle. It detects "holding" from the gripper angle alone,
+as a real robot must. A controller that only reads what the network predicts transfers to hardware
+unchanged.
+
+**Generalisation work (stage 3).**
+* 80% of training episodes randomise lighting, surface colours, object shades, arm colour, the
+  overview camera's pose and field of view, and the wrist-camera mounts.
+* A 4th test suite, *new looks*, measures performance under unseen random appearance.
+* Held-out sentence forms and colour+shape pairs remain for honest tests.
+* Retraining the same data only plateaus (see §6), so new skills and visual variety are what
+  improve generalisation.
+
+**Physical robot (stage 4).** `so101_lab/real/` and the website's *Real robot* panel:
+* `robot.py`:
+  * two follower arms on Feetech buses and three USB cameras, behind the simulator's interface;
+  * positronic's calibration convention (tick range mapped to the MJCF joint limits);
+  * an always-on safety filter: joint margins, ≤ 0.15 rad per joint per step, no targets
+    below the table, servo-temperature watchdog, STOP.
+* `perception.py`: the real-world teacher's eyes. It finds the coloured objects with the overview
+  camera (NumPy only). The camera is calibrated by clicking 6 points of the mat in the panel.
+* `self_train.py`: unattended real-world training.
+  * Each episode: look, invent an instruction, the model tries, the camera teacher labels every
+    step, judge.
+  * If the robot is still holding something, it puts it down somewhere new (it resets its own
+    table).
+  * Episodes are saved to `runs/real_data/`; the `real_finetune` preset mixes them with simulation.
+* Everything runs today against *simulated hardware*: choose it in the panel, or run
+  `tests/test_real_mock.py` and `tests/test_self_train_mock.py`.
+
+**When the arms arrive:**
+1. Install the drivers: `uv pip install feetech-servo-sdk opencv-python-headless`.
+2. Calibrate each arm: move every joint to both stops and record the min/max ticks. Positronic's
+   `drivers/motors/tools/calibrate_feetech.py` does this.
+3. Write `real_robot.json` (template: `RealConfig().save()`): the serial ports, servo IDs,
+   min/max ticks, camera device numbers, and which shape each colour is (`"shapes": {"red":
+   "cube", ...}`). Use one object per colour.
+4. Mount the arms 36 cm apart. Put the overview camera across the table, about 66 cm out and
+   60 cm up, aimed back at the arms. Use 4 cm objects in the six colours.
+5. In the panel, connect to *Physical robot*, click *Calibrate camera* and click the 6 points.
+6. Test with *Run on robot* (tick "I am watching"), then start self-training. Finally, train with
+   the `real_finetune` preset.
+
 ## 8. Files
 
 ```
@@ -214,7 +277,10 @@ so101_lab/assets/so101/       SO-101 MJCF + STL meshes (TheRobotStudio, Apache-2
 so101_lab/sim/scene.py        two-arm scene, cameras, objects, markers (MjSpec)
 so101_lab/sim/kinematics.py   IK (analytic pan + pitch-constrained Newton, binary pitch search)
 so101_lab/sim/env.py          environment: 10 Hz control, rendering, contacts
-so101_lab/sim/expert.py       scripted teacher (state feedback, action chunks)
+so101_lab/sim/expert.py       scripted teacher (state feedback, action chunks; TaskExpert for all tasks)
+so101_lab/sim/skills.py       pick / place / stack / push / hand-over controller (teacher + goal read-out)
+so101_lab/real/               physical robot: servo bus + cameras + safety, perception, self-training
+tests/                        perception, camera calibration, mock robot, mock self-training
 so101_lab/lang/grammar.py     vocabulary, phrases, templates, tokenizer (typo correction)
 so101_lab/lang/tasks.py       task sampler with IK feasibility checks
 so101_lab/lang/parser.py      rule-based referee used by the UI only

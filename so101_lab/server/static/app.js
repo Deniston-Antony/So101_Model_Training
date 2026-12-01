@@ -451,14 +451,14 @@ function renderLive() {
     }
     instr.append(el("span", { class: "word" }, el("span", { text: w }), bars));
   });
-  // reach / home / hold probabilities
+  // intent probabilities per arm
   const modes = $("modes");
   modes.replaceChildren();
   if (m.modes) {
     for (const [arm, probs] of Object.entries(m.modes)) {
       const sw = el("i", { class: `sw sw-${arm}` });
       const box = el("div", {}, el("div", { class: "mode-title" }, sw, document.createTextNode(`${arm} arm intent`)));
-      ["reach", "home", "hold"].forEach((name, i) => {
+      ["reach", "home", "hold", "pick", "place", "push"].forEach((name, i) => {
         const fill = el("div", { class: "meter-fill" }); fill.style.width = (probs[i] * 100).toFixed(0) + "%";
         box.append(el("div", { class: "mode-row" }, el("span", { text: name }), el("div", { class: "meter" }, fill), el("span", { class: "num", text: (probs[i] * 100).toFixed(0) + "%" })));
       });
@@ -546,12 +546,16 @@ function renderSuggestions(objs) {
   const leftObj = objs.filter((o) => o.y > 0.05).map((o) => `${o.color} ${o.shape}`);
   const rightObj = objs.filter((o) => o.y < -0.05).map((o) => `${o.color} ${o.shape}`);
   const s = [];
+  const cube = objs.find((o) => o.shape === "cube");
+  const notBall = objs.filter((o) => o.shape !== "ball").map((o) => `${o.color} ${o.shape}`);
+  if (leftObj[0]) s.push(`pick up the ${leftObj[0]}`);
+  if (rightObj[0]) s.push(`put the ${rightObj[0]} in the far right corner`);
+  if (notBall[0]) s.push(`push the ${notBall[0]} to the left`);
+  if (cube && notBall.find((n) => n !== `${cube.color} cube`)) s.push(`stack the ${notBall.find((n) => n !== `${cube.color} cube`)} on the ${cube.color} cube`);
+  if (leftObj[0]) s.push(`hand the ${leftObj[0]} to the right arm`);
+  if (leftObj[1] && rightObj[1]) s.push(`left arm grab the ${leftObj[1]} and right arm grab the ${rightObj[1]}`);
   if (leftObj[0]) s.push(`move the left arm to the ${leftObj[0]}`);
-  if (rightObj[0]) s.push(`right hand, go to the ${rightObj[0]}`);
-  if (leftObj[1] && rightObj[1]) s.push(`left arm to the ${leftObj[1]} and right arm to the ${rightObj[1]}`);
   if (named[2]) s.push(`go to the ${named[2]}`);
-  if (rightObj[0]) s.push(`move the right arm to the left of the ${rightObj[0]}`);
-  s.push("left arm to the far left corner and right arm to the near right corner");
   s.push("both arms go home");
   box.replaceChildren(el("span", { class: "small muted", text: "Try:" }), ...s.map((t) => el("button", { onclick: () => { $("cmd").value = t; runCommand(); }, text: t })));
 }
@@ -572,7 +576,7 @@ function hbar(label, v, ci, n) {
   row.title = `${label}: ${fmtPct(v, 1)} of ${n} episodes` + (ci ? ` (95% CI ${fmtPct(ci[0], 1)}–${fmtPct(ci[1], 1)})` : "");
   return row;
 }
-const SUITE_NAMES = { seen: "Seen instructions", unseen_phrasing: "Unseen phrasing", unseen_objects: "Unseen colour+shape" };
+const SUITE_NAMES = { seen: "Seen instructions", unseen_phrasing: "Unseen phrasing", unseen_objects: "Unseen colour+shape", new_looks: "New looks (lighting, colours, camera)" };
 const GROUP_NAMES = { obj_arm: "Named arm → object", obj_auto: "Nearest arm → object", rel: "Named arm → relation", rel_auto: "Nearest arm → relation", loc: "Named arm → table spot", loc_auto: "Nearest arm → table spot", home_arm: "One arm home", home_both: "Both arms home", dual: "Two arms, two goals" };
 function renderFinal() {
   const f = S.run && S.run.final;
@@ -594,7 +598,7 @@ function renderFinal() {
     lg.append(el("span", {}, lk, document.createTextNode(CTRL_NAMES[c])));
   }
   suites.append(lg);
-  for (const s of ["seen", "unseen_phrasing", "unseen_objects"]) {
+  for (const s of ["seen", "unseen_phrasing", "unseen_objects", "new_looks"]) {
     for (const [c, v] of [["goal", "--series-1"], ["chunk", "--series-2"]]) {
       const r = f.by_control[c] && f.by_control[c][s];
       if (!r) continue;
@@ -725,3 +729,57 @@ function init() {
   setInterval(renderModel, 15000);
 }
 init();
+
+
+// ------------------------------------------------------------------ real robot panel
+const REAL = { cal: null, points: [] };
+async function realPost(action, body = {}) {
+  try { await api(`/api/real/${action}`, body); } catch (e) { $("real-log").textContent = e.message + "\n" + $("real-log").textContent; }
+}
+async function realPoll() {
+  try {
+    const r = await (await fetch("/api/real/status")).json();
+    const st = $("real-state");
+    if (r.mode === "off") st.textContent = "Not connected." + (r.busy ? ` (${r.busy}…)` : "");
+    else {
+      const tmax = r.temps && r.temps.length ? Math.max(...r.temps) : null;
+      st.textContent = `${r.mode === "mock" ? "Simulated hardware" : "Physical robot"} · ${r.stopped ? "STOPPED" : "ready"}` +
+        (r.busy ? ` · ${r.busy.replace("_", " ")}…` : "") + (tmax != null ? ` · servo temp max ${tmax.toFixed(0)} °C` : "") +
+        (r.tcp ? ` · left gripper (${r.tcp.left.map((v) => (v * 100).toFixed(0)).join(", ")}) cm, right (${r.tcp.right.map((v) => (v * 100).toFixed(0)).join(", ")}) cm` : "");
+      $("real-img").src = "/api/real/frame?t=" + Date.now();
+    }
+    const lines = (r.log || []).concat((r.events || []).map((e) => "safety: " + e));
+    $("real-log").textContent = lines.slice().reverse().join("\n") + (r.error ? "\n" + r.error : "");
+  } catch (e) { /* server restarting */ }
+}
+function realCalStep() {
+  const hint = $("real-cal-hint");
+  if (!REAL.cal) { hint.textContent = ""; return; }
+  const i = REAL.cal.clicks.length;
+  if (i < REAL.points.length) hint.textContent = `Calibration ${i + 1}/${REAL.points.length}: click the ${REAL.points[i]}.`;
+}
+$("real-img").addEventListener("click", (ev) => {
+  if (!REAL.cal) return;
+  const img = $("real-img"), r = img.getBoundingClientRect();
+  const u = (ev.clientX - r.left) * img.naturalWidth / r.width, v = (ev.clientY - r.top) * img.naturalHeight / r.height;
+  REAL.cal.clicks.push([u, v]);
+  const dot = el("i"); dot.style.left = (100 * (ev.clientX - r.left) / r.width) + "%"; dot.style.top = (100 * (ev.clientY - r.top) / r.height) + "%";
+  $("real-clicks").append(dot);
+  if (REAL.cal.clicks.length >= REAL.points.length) {
+    realPost("calibrate_camera", { clicks: REAL.cal.clicks, width: img.naturalWidth, height: img.naturalHeight });
+    REAL.cal = null; $("real-cal-hint").textContent = "Fitting the camera…"; setTimeout(() => $("real-clicks").replaceChildren(), 3000);
+  } else realCalStep();
+});
+$("real-connect").onclick = () => realPost("connect", { mode: $("real-mode").value });
+$("real-disconnect").onclick = () => realPost("disconnect");
+$("real-estop").onclick = () => realPost("estop");
+$("real-release").onclick = () => realPost("release");
+$("real-stop").onclick = () => realPost("stop");
+$("real-run").onclick = () => realPost("command", { text: $("real-cmd").value, watching: $("real-watch").checked });
+$("real-train").onclick = () => realPost("self_train", { episodes: +$("real-eps").value, beta: +$("real-beta").value });
+$("real-cal").onclick = async () => {
+  REAL.points = (await (await fetch("/api/real/points")).json()).points;
+  REAL.cal = { clicks: [] }; $("real-clicks").replaceChildren(); realCalStep();
+};
+setInterval(realPoll, 1000);
+realPoll();

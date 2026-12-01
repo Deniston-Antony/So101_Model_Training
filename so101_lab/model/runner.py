@@ -14,8 +14,10 @@ from .policy import PolicyConfig, TinyVLA
 
 Q_CENTER = np.concatenate([HOME_Q, HOME_Q]).astype(np.float32)
 Q_SCALE = np.array([0.8, 0.8, 0.8, 0.8, 0.5, 0.5] * 2, dtype=np.float32)
-AUX_CENTER = np.array([0.22, 0.0, 0.09], dtype=np.float32)
-AUX_SCALE = np.array([0.12, 0.25, 0.04], dtype=np.float32)
+AUX_CENTER = np.array([0.22, 0.0, 0.07, 0.22, 0.0, 0.07, 0.0, 0.0], dtype=np.float32)
+AUX_SCALE = np.array([0.12, 0.25, 0.05, 0.12, 0.25, 0.05, 0.7, 0.7], dtype=np.float32)
+OLD_AUX_CENTER = np.array([0.22, 0.0, 0.09], dtype=np.float32)   # reach-only checkpoints
+OLD_AUX_SCALE = np.array([0.12, 0.25, 0.04], dtype=np.float32)
 
 
 def chunk_scale(horizon: int = CHUNK) -> np.ndarray:
@@ -123,30 +125,51 @@ class PolicyRunner:
         self.kin = kin
         self.smooth = target_smoothing
         self._tgt = {}
+        self._skills = None
+        self._squeeze: dict = {}
+        self._prev_grip: dict = {}
+        self._latched: dict = {}
+        self._hold_q: dict = {}
 
     def reset(self):
         self.history.clear()
         self.t = 0
         self.last = {}
         self._tgt = {}
+        self._squeeze = {}
+        self._prev_grip = {}
+        self._latched = {}
+        self._hold_q = {}
 
     def _goal_action(self, obs: dict, res: dict) -> np.ndarray:
+        """Goal read-out: the network says *what* (intent) and *where* (points); the arm's own
+        geometry and the shared skill controller decide *how*."""
         from ..sim.env import GRIPPER_CLOSED, GRIPPER_OPEN
         from ..sim.expert import _arm_step
+        from ..sim.skills import ArmState, SkillController, SkillTarget
+        if self._skills is None:
+            self._skills = SkillController(self.kin)
         q = obs["q"]
         out = q.copy()
         for i, arm in enumerate(("left", "right")):
             s = slice(6 * i, 6 * i + 6)
             mode = int(np.argmax(res["mode_prob"][i]))
-            if mode == 2:          # hold: keep still
+            aux = res["aux"][i].astype(np.float64)
+            grip = q[6 * i + 5]
+            prev_grip = self._prev_grip.get(arm, grip)
+            self._prev_grip[arm] = grip
+            if mode == 2:          # hold: keep still (at the pose where holding began: no gravity creep)
                 self._tgt.pop(arm, None)
+                anchor = self._hold_q.setdefault(arm, q[s].copy())
+                out[s] = anchor
                 continue
+            self._hold_q.pop(arm, None)
             if mode == 1:          # home
                 goal = HOME_Q.copy()
                 goal[5] = GRIPPER_CLOSED
                 self._tgt.pop(arm, None)
-            else:                  # reach the predicted 3-D target
-                p = res["aux"][i].astype(np.float64)
+            elif mode == 0:        # reach the predicted 3-D target
+                p = aux[:3]
                 prev = self._tgt.get(arm)
                 p = p if prev is None else self.smooth * prev + (1 - self.smooth) * p
                 self._tgt[arm] = p
@@ -155,8 +178,31 @@ class PolicyRunner:
                     continue
                 goal = qg.copy()
                 goal[4], goal[5] = 0.0, GRIPPER_OPEN
+            else:                  # pick / place / push with the predicted object + destination
+                prev = self._tgt.get(arm)
+                pts = aux[:6] if prev is None or len(prev) != 6 else self.smooth * prev + (1 - self.smooth) * aux[:6]
+                self._tgt[arm] = pts
+                yf = aux[6:8]
+                round_obj = np.hypot(*yf) < 0.5
+                yaw = float(np.arctan2(yf[0], yf[1]) / 4) if not round_obj else 0.0
+                # holding = the jaw stopped part-way while squeezing (no object would let it close fully);
+                # latched until the jaw is opened on purpose or closes on nothing
+                squeezing = self._squeeze.get(arm, False)
+                if squeezing and 0.05 < grip < 1.0 and abs(grip - prev_grip) < 0.03:
+                    self._latched[arm] = True
+                if not squeezing or grip <= 0.05 or grip >= 1.0:
+                    self._latched[arm] = False
+                held = self._latched.get(arm, False)
+                st = ArmState(q[s], self._tcp(arm, q[s]), held)
+                tg = SkillTarget(("pick", "place", "push")[mode - 3], pts[:3], yaw, pts[3:6], round_obj)
+                goal = self._skills.goal(arm, st, tg)
+                self._squeeze[arm] = goal[5] < 0.0
             out[s] = _arm_step(q[s], goal)
         return out
+
+    def _tcp(self, arm: str, q6: np.ndarray) -> np.ndarray:
+        tcp, _ = self.kin.fk(arm, q6)
+        return tcp
 
     @torch.inference_mode()
     def predict(self, obs: dict, tokens: np.ndarray, want_maps: bool = False) -> dict:
@@ -165,11 +211,15 @@ class PolicyRunner:
         tok = torch.as_tensor(np.asarray(tokens, dtype=np.int64), device=self.device).unsqueeze(0)
         out = self.model(imgs, qn, tok, return_maps=want_maps)
         rel = (out["chunk"][0].float() * self.scale).cpu().numpy()
-        res = {
-            "chunk": obs["q"][None, :] + rel,
-            "aux": (out["aux"][0].float().cpu().numpy() * AUX_SCALE + AUX_CENTER),
-            "mode_prob": torch.softmax(out["mode"][0].float(), -1).cpu().numpy(),
-        }
+        aux = out["aux"][0].float().cpu().numpy()
+        mode_prob = torch.softmax(out["mode"][0].float(), -1).cpu().numpy()
+        if aux.shape[-1] == 3:  # reach-only checkpoint (before manipulation): old normalisation
+            p = aux * OLD_AUX_SCALE + OLD_AUX_CENTER
+            aux = np.concatenate([p, p, np.zeros((2, 2), np.float32)], -1)
+            mode_prob = np.concatenate([mode_prob, np.zeros((2, 3), np.float32)], -1)
+        else:
+            aux = aux * AUX_SCALE + AUX_CENTER
+        res = {"chunk": obs["q"][None, :] + rel, "aux": aux, "mode_prob": mode_prob}
         if want_maps:
             res["maps"] = {k: v[0].float().cpu().numpy() for k, v in out["maps"].items()}
             res["word_attn"] = out["word_attn"][0].float().cpu().numpy()

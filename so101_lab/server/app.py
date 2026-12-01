@@ -16,7 +16,7 @@ import threading
 import time
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Request, Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -168,6 +168,8 @@ def create_app(auto_resume: bool = True) -> FastAPI:
     mgr = TrainingManager()
     mon = Monitor()
     viewer = ViewerManager()
+    from .real_manager import RealRobotManager
+    real = RealRobotManager()
     from .test_session import TestSession, available_models
     session = TestSession()
     last_scene: dict = {}
@@ -367,6 +369,38 @@ def create_app(auto_resume: bool = True) -> FastAPI:
         if p and p.exists():
             return Response(p.read_bytes(), media_type="image/jpeg")
         raise HTTPException(404, "no frame yet")
+
+    # ---------------------------------------------------------------- real robot
+    @app.get("/api/real/status")
+    def real_status():
+        return real.status()
+
+    @app.get("/api/real/frame")
+    def real_frame():
+        data = real.jpeg()
+        if not data:
+            raise HTTPException(404, "no camera frame yet")
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/real/points")
+    def real_points():
+        from ..real.perception import mat_reference_points
+        return dict(points=list(mat_reference_points()))
+
+    @app.post("/api/real/{action}")
+    async def real_action(action: str, request: Request):
+        body = {}
+        try:
+            body = await request.json()
+        except Exception:
+            pass
+        allowed = {"connect", "disconnect", "estop", "stop", "release", "command", "calibrate_camera", "self_train"}
+        if action not in allowed:
+            raise HTTPException(404, "unknown action")
+        if action == "command" and not body.get("watching"):
+            raise HTTPException(400, "confirm that you are watching the robot")
+        real.submit(dict(body, type=action))
+        return dict(ok=True)
 
     # ---------------------------------------------------------------- WebSocket
     def latest_frames() -> list[dict]:

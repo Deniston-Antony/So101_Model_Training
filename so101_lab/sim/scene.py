@@ -40,6 +40,7 @@ SHAPES = ("cube", "ball", "cylinder")
 OBJ_HALF = 0.02  # 4 cm objects
 OBJ_HEIGHT = {"cube": 2 * OBJ_HALF, "ball": 2 * OBJ_HALF, "cylinder": 0.05}
 PARK_Z = -3.0  # unused objects are parked under the floor
+OBJ_DENSITY = 300.0  # kg/m^3: a 4 cm cube weighs ~19 g (light foam/wood)
 
 TABLE_X = (-0.14, 0.50)
 TABLE_Y = (-0.52, 0.52)
@@ -169,6 +170,7 @@ def build_spec(randomize_visuals: bool = False, rng: np.random.Generator | None 
     for arm in ARMS:
         arm_spec = _load_arm_spec()
         gripper = arm_spec.body("gripper")
+        _add_finger_pads(arm_spec)
         # Tool-centre point between the finger tips (the model's gripperframe site).
         gripper.add_site(name="tcp", pos=[-0.0079, -0.0002, -0.0981], size=[0.004, 0, 0],
                          group=3, rgba=[1, 0, 0, 1])
@@ -184,16 +186,23 @@ def build_spec(randomize_visuals: bool = False, rng: np.random.Generator | None 
     for name, (pos, tgt, fovy) in CAMERAS.items():
         wb.add_camera(name=name, pos=pos, quat=_quat_from_xyaxes(_xyaxes_lookat(pos, tgt)), fovy=fovy)
 
-    # ---- objects (static mocap bodies, one per colour x shape) ---------------------
+    # ---- objects: free rigid bodies that can be pushed, grasped and stacked ----------
+    # Unused objects rest on a hidden shelf far under the floor.
+    wb.add_geom(name="shelf", type=mujoco.mjtGeom.mjGEOM_BOX, size=[3, 3, 0.05],
+                pos=[0, 0, PARK_Z - 0.05], contype=1, conaffinity=1, group=5)
     for color, rgb in COLORS.items():
         spec.add_material(name=f"obj_{color}", rgba=[*rgb, 1.0], specular=0.3, shininess=0.4)
         for shape in SHAPES:
-            body = wb.add_body(name=f"{color}_{shape}", mocap=True, pos=[0, 0, PARK_Z])
-            kw = dict(material=f"obj_{color}", contype=0, conaffinity=0, group=1)
+            body = wb.add_body(name=f"{color}_{shape}", pos=[0, 0, PARK_Z + 0.05])
+            body.add_freejoint(name=f"{color}_{shape}")
+            kw = dict(material=f"obj_{color}", contype=1, conaffinity=1, group=1, condim=4,
+                      friction=[1.2, 0.01, 0.001], solref=[0.01, 1], solimp=[0.95, 0.99, 0.001, 0.5, 2],
+                      density=OBJ_DENSITY)
             if shape == "cube":
                 body.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[OBJ_HALF] * 3, **kw)
-            elif shape == "ball":
-                body.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[OBJ_HALF, 0, 0], **kw)
+            elif shape == "ball":  # rolling friction so a nudged ball stops instead of rolling away
+                kb = dict(kw, condim=6, friction=[1.2, 0.02, 0.004])
+                body.add_geom(type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[OBJ_HALF, 0, 0], **kb)
             else:
                 body.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER,
                               size=[OBJ_HALF * 0.9, OBJ_HEIGHT["cylinder"] / 2, 0], **kw)
@@ -220,6 +229,30 @@ def randomize_visual_spec(spec: mujoco.MjSpec, rng: np.random.Generator) -> None
     spec.light("key").diffuse = [0.55 * k] * 3
 
 
+
+def _add_finger_pads(arm_spec: mujoco.MjSpec) -> None:
+    """Replace the jaws' convex-hull collision with thin finger pads.
+
+    MuJoCo collides meshes through their convex hulls, which fill the space between the
+    curved fingers, so nothing fits in the grip. Box pads on the inner faces fix that.
+    """
+    pad = dict(type=mujoco.mjtGeom.mjGEOM_BOX, contype=1, conaffinity=1, condim=4,
+               friction=[1.5, 0.02, 0.002], solref=[0.004, 1],
+               solimp=[0.95, 0.99, 0.0005, 0.5, 2], group=3, rgba=[0.2, 0.2, 0.2, 1])
+    for name in ("gripper", "moving_jaw_so101_v1"):
+        for g in arm_spec.body(name).geoms:
+            if g.contype or g.conaffinity:
+                if name == "moving_jaw_so101_v1" or g.meshname != "sts3215_03a_v1":
+                    g.contype, g.conaffinity = 0, 0
+    # weaker gripper squeeze (~1.2 N m, ~18 N at the pads) - close to the real STS3215 gripper
+    arm_spec.actuator("gripper").forcerange = [-1.2, 1.2]
+    # fixed finger: inner face at x = -0.0079 in the gripper frame, tip at z = -0.104
+    arm_spec.body("gripper").add_geom(name="pad_fixed", pos=[-0.0104, 0.0, -0.086],
+                                      size=[0.0025, 0.008, 0.018], **pad)
+    # moving finger: inner face at x = -0.0123 in the jaw frame, finger along -y
+    arm_spec.body("moving_jaw_so101_v1").add_geom(name="pad_moving", pos=[-0.0098, -0.065, 0.019],
+                                                 quat=[0.99281, 0, 0, -0.11971], size=[0.0025, 0.0175, 0.007], **pad)
+
 class Handles:
     """Index lookups into a compiled model (joint qpos addresses, actuators, sites, mocap)."""
 
@@ -230,9 +263,12 @@ class Handles:
         self.act_ids = {a: np.array([model.actuator(f"{a}/{j}").id for j in JOINTS]) for a in ARMS}
         self.tcp_site = {a: model.site(f"{a}/tcp").id for a in ARMS}
         self.gripper_body = {a: model.body(f"{a}/gripper").id for a in ARMS}
+        self.pads = {a: (model.geom(f"{a}/pad_fixed").id, model.geom(f"{a}/pad_moving").id) for a in ARMS}
         self.cam = {"global": model.camera("global").id, "display": model.camera("display").id,
                     "left": model.camera("left/wrist").id, "right": model.camera("right/wrist").id}
-        self.obj_mocap = {n: model.body(n).mocapid[0] for n in object_names()}
+        self.obj_qpos = {n: model.joint(n).qposadr[0] for n in object_names()}
+        self.obj_dof = {n: model.joint(n).dofadr[0] for n in object_names()}
+        self.obj_body = {n: model.body(n).id for n in object_names()}
         self.marker_mocap = {n: model.body(n).mocapid[0]
                              for n in ("target_left", "target_right", "pred_left", "pred_right")}
         lo = {a: model.jnt_range[[model.joint(f"{a}/{j}").id for j in JOINTS], 0] for a in ARMS}

@@ -30,6 +30,9 @@ import numpy as np
 
 from ..config import GPU_BUDGET_GB, MODELS_DIR, make_config
 from ..viz import atomic_write
+N_AUX = 8   # per-arm auxiliary targets (see sim/expert.py)
+N_MODES = 6  # reach, home, hold, pick, place, push
+CAPABILITIES = "reach+pick+place+stack+push+handover"
 
 STAGES = [
     ("setup", "Environment & model setup"),
@@ -142,7 +145,7 @@ class GPUReplay:
         spec = {
             "global": ((gh, gw, 3), torch.uint8), "left": ((wh, ww, 3), torch.uint8),
             "right": ((wh, ww, 3), torch.uint8), "q": ((12,), torch.float32),
-            "chunk": ((chunk, 12), torch.float32), "aux": ((2, 3), torch.float32),
+            "chunk": ((chunk, 12), torch.float32), "aux": ((2, N_AUX), torch.float32),
             "modes": ((2,), torch.int64), "tokens": ((max_tokens,), torch.int64),
         }
         self.cap = int(capacity)
@@ -156,7 +159,7 @@ class GPUReplay:
     def bytes_per_sample(chunk: int = 10, max_tokens: int = 32) -> int:
         from ..sim.scene import GLOBAL_WH, WRIST_WH
         return (GLOBAL_WH[0] * GLOBAL_WH[1] * 3 + 2 * WRIST_WH[0] * WRIST_WH[1] * 3
-                + 4 * (12 + chunk * 12 + 6) + 8 * (2 + max_tokens))
+                + 4 * (12 + chunk * 12 + 2 * N_AUX) + 8 * (2 + max_tokens))
 
     def add(self, arrays: dict) -> None:
         torch = self.torch
@@ -220,7 +223,7 @@ class Pipeline:
         seed = self.cfg["seed"] * 1000 + int(time.time()) % 1000
         for i in range(self.cfg["workers"]):
             self._spawn_data_worker(i, seed + i)
-        suite = {"seen": 32} if self.cfg["preset"] != "smoke" else {"seen": 3}
+        suite = {"seen": int(self.cfg.get("periodic_eval", 16))}
         p = ctx.Process(target=evaluator, name="evaluator",
                         args=(seed + 99, self.out_q, self.job_q, self.ctl, str(self.policy_path),
                               str(self.run_dir / "live"), suite), daemon=True)
@@ -232,7 +235,8 @@ class Pipeline:
         from .workers import data_worker
         p = self.ctx.Process(target=data_worker, name=f"sim-worker-{i}",
                              args=(i, seed, self.out_q, self.job_q, self.ctl, str(self.policy_path),
-                                   bool(self.cfg.get("all_data", False))), daemon=True)
+                                   bool(self.cfg.get("all_data", False)), float(self.cfg.get("randomize", 0.8))),
+                             daemon=True)
         p.start()
         self.procs[i] = p
 
@@ -284,7 +288,7 @@ class Pipeline:
             if kind == "episode":
                 _, wid, arrays, meta = msg
                 nsteps = len(arrays["q"])
-                if self.val is not None and meta.get("kind") == "kinematic" and self.val.size < self.val.cap and np.random.rand() < 0.04:
+                if self.val is not None and meta.get("kind") in ("kinematic", "demo") and self.val.size < self.val.cap and np.random.rand() < 0.04:
                     self.val.add(arrays)
                 else:
                     self.replay.add(arrays)
@@ -351,6 +355,21 @@ class Pipeline:
                     buffer_gb=round(self.replay.cap * GPUReplay.bytes_per_sample() / 1e9, 2))
 
     # ------------------------------------------------------------------ main
+    def _load_real_data(self, cfg) -> None:
+        """Episodes recorded on the physical robot (real/self_train.py) join the replay buffer,
+        repeated `real_repeat` times so they are not drowned by simulated data."""
+        if not cfg.get("real_data"):
+            return
+        from ..real.self_train import REAL_DATA
+        files = sorted(REAL_DATA.glob("*.npz"))
+        n = 0
+        for f in files:
+            d = dict(np.load(f))
+            for _ in range(int(cfg.get("real_repeat", 4))):
+                self.replay.add(d)
+            n += len(d["q"])
+        self.st.log(f"loaded {len(files)} real-robot episodes ({n} steps) x{cfg.get('real_repeat', 4)} into the replay buffer")
+
     def run(self):
         import torch
         cfg = self.cfg
@@ -423,6 +442,7 @@ class Pipeline:
         cap = int(cfg["buffer_gb"] * 1e9 / bps)
         self.replay = GPUReplay(cap, dev, CHUNK, MAX_TOKENS)
         self.val = GPUReplay(min(4000, max(256, cap // 25)), dev, CHUNK, MAX_TOKENS)
+        self._load_real_data(cfg)
         st.log(f"GPU replay buffer: {cap:,} samples ({cap * bps / 1e9:.2f} GB) + validation {self.val.cap:,}")
 
         chunk_scale = torch.as_tensor(CHUNK_SCALE, device=dev)
@@ -501,9 +521,9 @@ class Pipeline:
             tgt = batch["chunk"] / chunk_scale
             l_act = (pred - tgt).abs().mean()
             l_aux = torch.nn.functional.smooth_l1_loss(out["aux"].float(), (batch["aux"] - aux_c) / aux_s)
-            l_mode = torch.nn.functional.cross_entropy(out["mode"].float().reshape(-1, 3), batch["modes"].reshape(-1))
+            l_mode = torch.nn.functional.cross_entropy(out["mode"].float().reshape(-1, N_MODES), batch["modes"].reshape(-1))
             first = ((pred[:, 0] - tgt[:, 0]) * chunk_scale[0]).abs().mean()  # rad, first action
-            aux_err = ((out["aux"].float() * aux_s + aux_c) - batch["aux"]).norm(dim=-1).mean()  # metres
+            aux_err = ((out["aux"].float() * aux_s + aux_c) - batch["aux"])[..., :3].norm(dim=-1).mean()  # metres
             loss = l_act + cfg["aux_weight"] * l_aux + cfg["mode_weight"] * l_mode
             return loss, dict(l_act=l_act, l_aux=l_aux, l_mode=l_mode, first_rad=first, aux_m=aux_err)
 
@@ -667,7 +687,7 @@ class Pipeline:
         st.set_stage("export")
         from ..model.runner import export_safetensors
         MODELS_DIR.mkdir(exist_ok=True)
-        meta = dict(name="SO101-TinyVLA", run_id=self.run_dir.name, preset=cfg["preset"], vocab=tok.vocab,
+        meta = dict(name="SO101-TinyVLA", capabilities=CAPABILITIES, run_id=self.run_dir.name, preset=cfg["preset"], vocab=tok.vocab,
                     params=n_params, iterations=total, results=final, created=time.time(),
                     selected_checkpoint=st.status.get("selected"),
                     inputs=dict(global_camera="3x96x128 RGB", wrist_cameras="2 x 3x64x64 RGB",
@@ -683,8 +703,9 @@ class Pipeline:
             seen = su.get("seen", {}).get("success")
             if seen is None:
                 return -1.0
-            return 0.6 * seen + 0.2 * su.get("unseen_phrasing", {}).get("success", seen) + \
-                0.2 * su.get("unseen_objects", {}).get("success", seen)
+            return 0.5 * seen + 0.15 * su.get("unseen_phrasing", {}).get("success", seen) + \
+                0.15 * su.get("unseen_objects", {}).get("success", seen) + \
+                0.2 * su.get("new_looks", {}).get("success", seen)
         new_score = deploy_score(final)
         old_meta = MODELS_DIR / "so101_tinyvla.json"
         old_score = -1.0
@@ -693,7 +714,21 @@ class Pipeline:
                 old_score = deploy_score(json.loads(old_meta.read_text()).get("results"))
             except Exception:
                 old_score = -1.0
-        promoted = new_score >= old_score
+        old_caps = ""
+        if old_meta.exists():
+            try:
+                old_caps = json.loads(old_meta.read_text()).get("capabilities", "")
+            except Exception:
+                pass
+        upgraded = old_caps != CAPABILITIES  # a model with more skills replaces a reach-only one
+        promoted = upgraded or new_score >= old_score
+        if upgraded and old_meta.exists():
+            arch = MODELS_DIR / "archive" / (old_caps or "reach_only")
+            arch.mkdir(parents=True, exist_ok=True)
+            for f in MODELS_DIR.glob("so101_tinyvla*"):
+                if f.is_file():
+                    f.replace(arch / f.name)
+            st.log(f"archived the previous model ({old_caps or 'reach only'}) to {arch}")
         st.log(f"deployment score {new_score:.3f} vs current models/ {old_score:.3f}")
         if promoted:
             export_safetensors(ema, MODELS_DIR / "so101_tinyvla.safetensors", meta)
@@ -722,7 +757,7 @@ class Pipeline:
         for c in ("goal", "chunk"):
             rc = [x for x in res if x.get("control", "goal") == c]
             suites = {}
-            for s in ("seen", "unseen_phrasing", "unseen_objects"):
+            for s in ("seen", "unseen_phrasing", "unseen_objects", "new_looks"):
                 r = [x for x in rc if x["suite"] == s]
                 if not r:
                     continue

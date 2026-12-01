@@ -251,3 +251,11 @@ img:not([src]) { visibility: hidden; }
 .log { max-height: 280px; overflow: auto; font: 12px/1.4 ui-monospace, Menlo, monospace; background: var(--surface-2); padding: 10px;
   border-radius: 8px; margin: 8px 0 0; white-space: pre-wrap; }
 table.runs td button { font-size: 11px; padding: 2px 8px; }
+
+/* ---- real robot panel */
+.real-cam-wrap { position: relative; }
+#real-img { width: 100%; height: auto; border-radius: 6px; background: var(--surface-2, #222); cursor: crosshair; }
+.real-clicks { position: absolute; inset: 0; pointer-events: none; }
+.real-clicks i { position: absolute; width: 10px; height: 10px; margin: -5px 0 0 -5px; border-radius: 50%; background: #e76624; border: 2px solid #fff; }
+button.danger { background: #c62828; color: #fff; border-color: #c62828; font-weight: 700; }
+#real-log { max-height: 220px; overflow: auto; }

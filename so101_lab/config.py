@@ -18,20 +18,26 @@ CPU_CORES = [int(c) for c in os.environ.get("SO101_CPUS", "0,1,2,3").split(",")]
 # bc_iters     : behaviour-cloning iterations (workers keep streaming fresh expert demos)
 # dagger_iters : DAgger iterations (workers roll out the learner, the expert labels)
 # buffer_gb    : GPU replay buffer size (images are stored on the GPU as uint8)
+EVAL4 = lambda n: dict(seen=n, unseen_phrasing=n // 2, unseen_objects=n * 3 // 8, new_looks=n * 3 // 8)  # noqa: E731
 PRESETS = {
     "smoke": dict(workers=2, warmup_steps=1500, bc_iters=300, dagger_iters=200, buffer_gb=0.25,
-                  batch=64, eval_every=150, final_eval=dict(seen=12, unseen_phrasing=6, unseen_objects=6)),
-    "quick": dict(workers=3, warmup_steps=10000, bc_iters=5000, dagger_iters=2000, buffer_gb=1.5,
-                  batch=256, eval_every=1000, final_eval=dict(seen=100, unseen_phrasing=50, unseen_objects=40)),
-    "standard": dict(workers=3, warmup_steps=40000, bc_iters=45000, dagger_iters=15000, buffer_gb=4.0,
-                     batch=256, eval_every=3000, final_eval=dict(seen=400, unseen_phrasing=200, unseen_objects=120)),
-    "full": dict(workers=3, warmup_steps=50000, bc_iters=75000, dagger_iters=25000, buffer_gb=4.5,
-                 batch=256, eval_every=4000, final_eval=dict(seen=600, unseen_phrasing=300, unseen_objects=200)),
+                  batch=64, eval_every=150, periodic_eval=4, final_eval=dict(seen=8, unseen_phrasing=4,
+                                                                             unseen_objects=4, new_looks=4)),
+    "quick": dict(workers=3, warmup_steps=15000, bc_iters=8000, dagger_iters=3000, buffer_gb=2.0,
+                  batch=256, eval_every=2000, periodic_eval=12, final_eval=EVAL4(64)),
+    "standard": dict(workers=3, warmup_steps=60000, bc_iters=80000, dagger_iters=25000, buffer_gb=4.0,
+                     batch=256, eval_every=5000, periodic_eval=16, final_eval=EVAL4(240)),
+    "full": dict(workers=3, warmup_steps=80000, bc_iters=140000, dagger_iters=40000, buffer_gb=4.0,
+                 batch=256, eval_every=8000, periodic_eval=20, final_eval=EVAL4(320)),
     # deployment fine-tune: start from the exported model, train on ALL phrasings and objects
-    "finetune": dict(workers=3, warmup_steps=30000, bc_iters=10000, dagger_iters=2000, buffer_gb=4.0,
-                     batch=256, eval_every=3000, lr=3e-4, min_lr=2e-5, warmup_iters=200,
-                     init_from="models/so101_tinyvla_fp32.pt", all_data=True,
-                     final_eval=dict(seen=400, unseen_phrasing=200, unseen_objects=120)),
+    "finetune": dict(workers=3, warmup_steps=40000, bc_iters=20000, dagger_iters=6000, buffer_gb=4.0,
+                     batch=256, eval_every=4000, periodic_eval=16, lr=3e-4, min_lr=2e-5, warmup_iters=200,
+                     init_from="models/so101_tinyvla_fp32.pt", all_data=True, final_eval=EVAL4(240)),
+    # after real-world self-training: fine-tune on simulated + recorded real-robot episodes
+    "real_finetune": dict(workers=3, warmup_steps=20000, bc_iters=15000, dagger_iters=0, buffer_gb=4.0,
+                          batch=256, eval_every=3000, periodic_eval=12, lr=2e-4, min_lr=2e-5, warmup_iters=200,
+                          init_from="models/so101_tinyvla_fp32.pt", all_data=True, real_data=True, real_repeat=4,
+                          final_eval=EVAL4(120)),
 }
 DEFAULT_PRESET = "standard"
 
@@ -46,6 +52,8 @@ COMMON = dict(
     seed=0,
     init_from="",                          # start from these weights (fine-tuning)
     all_data=False,                        # include held-out phrasings/objects in training
+    randomize=0.8,                         # share of training episodes with randomised looks (sim-to-real)
+    real_data=False, real_repeat=4,        # mix in episodes recorded on the physical robot
 )
 
 

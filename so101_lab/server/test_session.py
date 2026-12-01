@@ -132,6 +132,10 @@ class TestSession:
 
     def _why_unscored(self, words: list[str]) -> str:
         from ..lang import grammar as G
+        from ..lang.parser import LAST_REASON
+        if LAST_REASON[0] == "cross":
+            return ("That destination is on the other arm's side, which this arm cannot reach. "
+                    "Hand the object over first (e.g. 'hand the red cube to the left arm'), then place it.")
         colors = [c for c, ws in G.COLOR_WORDS.items() if set(ws) & set(words)]
         shapes = [s for s, ws in G.SHAPE_WORDS.items() if set(ws) & set(words) - ({"can"} if "you" in words else set())]
         if colors or shapes:
@@ -150,11 +154,12 @@ class TestSession:
             controller = "goal"
         from ..lang.parser import parse
         from ..lang.tasks import Task
-        from ..rollout import MAX_STEPS, judge
-        from ..sim.expert import Expert
+        from ..rollout import judge
+        from ..sim.expert import TaskExpert
         from ..sim.scene import ARMS
         self.stop_flag.clear()
         words, notes = self.tok.normalize(text)
+        self.env.sync_layout()
         q12 = self.env.q()
         ref = parse(text, self.env.layout, self.tok, self.env.kin, q12)
         parsed = None if ref is None else {a: dict(mode=g.mode, desc=g.desc,
@@ -172,11 +177,14 @@ class TestSession:
             return
         tokens = self.tok.encode(text)
         tcp_start = {a: self.env.tcp(a) for a in ARMS}
+        obj_start = {o.name: self.env.obj_pos(o.name) for o in self.env.layout.objects}
         targets = None
         if ref is not None:
-            targets = {a: (g.target if g.mode == "reach" else self.env.home_tcp[a] if g.mode == "home" else None)
+            targets = {a: (g.target if g.mode == "reach" else self.env.home_tcp[a] if g.mode == "home"
+                           else g.dest if g.dest is not None else None)
                        for a, g in ref.goals.items()}
-        expert = Expert(ref) if controller == "expert" else None
+        expert = TaskExpert(ref, self.env.kin) if controller == "expert" else None
+        max_steps = ref.max_steps if ref is not None and ref.manipulation else (150 if expert is None else 40)
         if self.runner is not None:
             self.runner.reset()
             if controller != "expert":
@@ -184,17 +192,21 @@ class TestSession:
         last = {}
         t_next = time.time()
         steps = 0
-        for t in range(MAX_STEPS):
+        settle = 0
+        for t in range(max_steps):
             if self.stop_flag.is_set():
                 break
             obs = self.env.observe()
             if expert is not None:
-                action = expert.chunk(obs["q"])[0]
+                action = expert.label(self.env, obs["q"], tcp_start)[0][0]
                 last = {}
             else:
                 action = self.runner.act(obs, tokens, want_maps=True)
                 last = self.runner.last
-            preds = {a: last["aux"][i] for i, a in enumerate(ARMS)} if "aux" in last else None
+            preds = None
+            if "aux" in last:
+                md = [int(np.argmax(last["mode_prob"][i])) for i in range(2)]
+                preds = {a: (last["aux"][i][3:6] if md[i] in (4, 5) else last["aux"][i][:3]) for i, a in enumerate(ARMS)}
             self.env.set_markers(targets, preds)
             self.env.step(action)
             steps += 1
@@ -205,6 +217,13 @@ class TestSession:
                         dist={a: round(float(np.linalg.norm(self.env.tcp(a) - targets[a])) * 100, 1)
                               for a in ARMS if targets and targets.get(a) is not None})
             self._publish(last, meta)
+            if ref is not None and judge(self.env, ref, tcp_start, obj_start)[0]:
+                settle += 1
+                if settle > 6:
+                    break
+            elif ref is None and t >= 40 and not any(int(np.argmax(last.get("mode_prob", np.zeros((2, 6)))[i])) >= 3
+                                                     for i in range(2)):
+                break
             t_next += 0.1
             time.sleep(max(0.0, t_next - time.time()))
         result = dict(steps=steps, stopped=self.stop_flag.is_set())
@@ -213,11 +232,15 @@ class TestSession:
             result.update(success=None, message=f"The {' and '.join(unreachable)} arm cannot reach that target (outside "
                                                 f"its workspace), so the command is not scored. Try the other arm.")
         elif ref is not None:
-            ok_all, ok, dist = judge(self.env, ref, tcp_start)
+            ok_all, ok, dist = judge(self.env, ref, tcp_start, obj_start)
             result.update(success=bool(ok_all), arm_ok=ok, dist_cm={a: round(d * 100, 1) for a, d in dist.items()},
                           goals={a: g.desc or g.mode for a, g in ref.goals.items()})
         else:
             result.update(success=None, message=self._why_unscored(words))
+        self.env.sync_layout()
+        objs = [dict(name=o.name, color=o.color, shape=o.shape, x=round(float(o.pos[0]), 3),
+                     y=round(float(o.pos[1]), 3)) for o in self.env.layout.objects]
+        self._set(objects=objs)
         hist = (self.snapshot().get("history") or [])[-19:] + [dict(text=text, controller=controller,
                                                                      success=result.get("success"))]
         self._set(busy=False, result=result, history=hist)

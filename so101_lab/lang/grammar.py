@@ -73,6 +73,21 @@ PREFIX = ["", "", "", "please ", "now ", "robot, ", "okay ", "hey robot, ", "cou
           "i need you to ", "go ahead and ", "would you ", "please can you "]
 SUFFIX = ["", "", "", " please", " now", " thanks", " carefully", " for me", " straight away"]
 
+# ---- manipulation words
+GRAB_VERBS = ["pick up", "grab", "grasp", "lift", "take", "collect", "get", "seize"]
+CARRY_VERBS = ["put", "place", "move", "bring", "carry", "set", "drop", "transfer"]
+STACK_PHRASES = ["on top of", "on", "onto", "on top of the"]
+PUSH_VERBS = ["push", "slide", "nudge", "shove", "sweep"]
+PUSH_DIRS = {  # direction in the table plane, phrases
+    "left": ((0.0, 1.0), ["to the left", "left", "leftwards", "towards the left"]),
+    "right": ((0.0, -1.0), ["to the right", "right", "rightwards", "towards the right"]),
+    "away": ((1.0, 0.0), ["away", "forward", "further away", "to the back", "away from you"]),
+    "closer": ((-1.0, 0.0), ["closer", "towards you", "back", "nearer", "to the front"]),
+}
+PUSH_DISTANCE = 0.08
+GIVE_VERBS = ["hand", "pass", "give", "transfer"]
+DEST_LOC_PREP = ["in the", "to the", "into the", "on the", "over to the"]
+
 # Colour/shape combinations never used as targets during training (generalisation test).
 HELDOUT_COMBOS = {"purple_cylinder", "orange_cube"}
 
@@ -159,10 +174,72 @@ T_DUAL = [
     "{a1} {g1} plus {a2} {g2}",                           # held out
 ]
 
+# ---- manipulation templates. {grab} grab verb, {carry} carry verb, {dest} destination phrase,
+# {obj2} second object, {dir} push direction, {push} push verb, {give} give verb, {a2} other arm.
+T_PICK = [
+    "{pre}{grab} the {obj} with the {arm}{suf}",
+    "{arm}, {grab} the {obj}{suf}",
+    "{pre}use the {arm} to {grab} the {obj}{suf}",
+    "{pre}pick the {obj} up with the {arm}{suf}",
+    "{arm} {grab} {obj}",
+    "{pre}have the {arm} lift the {obj}{suf}",
+    "with the {arm}, pick up the {obj}{suf}",              # held out
+    "{pre}let the {arm} take hold of the {obj}{suf}",     # held out
+]
+T_PICK_AUTO = [
+    "{pre}{grab} the {obj}{suf}",
+    "{pre}pick the {obj} up{suf}",
+    "{pre}lift up the {obj}{suf}",
+    "{pre}take hold of the {obj}{suf}",                   # held out
+]
+T_PLACE = [
+    "{pre}{carry} the {obj} {dest}{suf}",
+    "{pre}pick up the {obj} and put it {dest}{suf}",
+    "{pre}{grab} the {obj} then place it {dest}{suf}",
+    "{pre}use the {arm} to {carry} the {obj} {dest}{suf}",
+    "{arm}, {carry} the {obj} {dest}{suf}",
+    "{obj} {dest}",
+    "{pre}relocate the {obj} {dest}{suf}",                # held out
+    "{pre}take the {obj} and leave it {dest}{suf}",       # held out
+]
+T_STACK = [
+    "{pre}stack the {obj} on the {obj2}{suf}",
+    "{pre}put the {obj} on top of the {obj2}{suf}",
+    "{pre}place the {obj} onto the {obj2}{suf}",
+    "{pre}pile the {obj} on the {obj2}{suf}",
+    "{arm}, stack the {obj} on the {obj2}{suf}",
+    "{pre}build a tower with the {obj} on the {obj2}{suf}",  # held out
+    "{pre}set the {obj} on top of the {obj2}{suf}",          # held out
+]
+T_PUSH = [
+    "{pre}{push} the {obj} {dir}{suf}",
+    "{pre}use the {arm} to {push} the {obj} {dir}{suf}",
+    "{arm}, {push} the {obj} {dir}{suf}",
+    "{pre}{push} the {obj} a little {dir}{suf}",
+    "{obj} {dir}",
+    "{pre}give the {obj} a push {dir}{suf}",               # held out
+]
+T_GIVE = [
+    "{pre}{give} the {obj} to the {a2}{suf}",
+    "{arm}, {give} the {obj} to the {a2}{suf}",
+    "{pre}let the {arm} pass the {obj} over to the {a2}{suf}",
+    "{pre}move the {obj} from the {arm} to the {a2}{suf}",
+    "{pre}hand over the {obj} to the {a2}{suf}",            # held out
+]
+T_DUAL_PICK = [
+    "{pre}{grab} the {o1} with the {a1} and the {o2} with the {a2}{suf}",
+    "{a1} {grab} the {o1}, {a2} {grab} the {o2}",
+    "{pre}pick up the {o1} using the {a1} while the {a2} picks up the {o2}{suf}",
+    "{a1}: {o1}, {a2}: {o2}, pick them up",
+    "{pre}lift the {o1} with the {a1} and lift the {o2} with the {a2}{suf}",  # held out
+]
+
 TEMPLATE_GROUPS = {
     "obj_arm": (T_OBJ_ARM, 3), "obj_auto": (T_OBJ_AUTO, 2), "rel": (T_REL, 1), "rel_auto": (T_REL_AUTO, 1),
     "loc": (T_LOC, 1), "loc_auto": (T_LOC_AUTO, 1), "home_arm": (T_HOME_ARM, 1), "home_both": (T_HOME_BOTH, 1),
     "dual": (T_DUAL, 2),
+    "pick": (T_PICK, 2), "pick_auto": (T_PICK_AUTO, 1), "place": (T_PLACE, 2), "stack": (T_STACK, 2),
+    "push": (T_PUSH, 1), "give": (T_GIVE, 1), "dual_pick": (T_DUAL_PICK, 1),
 }  # value: (templates, number of held-out templates at the end of the list)
 
 
@@ -185,6 +262,9 @@ def _all_text() -> list[str]:
         for v in d.values():
             pieces += v
     pieces += GENERIC_OBJECT + BOTH_WORDS + HOME_PHRASES + VERB_TRANSITIVE + VERB_INTRANSITIVE + PREP + PREFIX + SUFFIX
+    pieces += GRAB_VERBS + CARRY_VERBS + STACK_PHRASES + PUSH_VERBS + GIVE_VERBS + DEST_LOC_PREP
+    for _, phrases in PUSH_DIRS.values():
+        pieces += phrases
     for _, phrases in RELATIONS.values():
         pieces += phrases
     for _, phrases, _ in LOCATIONS.values():
@@ -306,6 +386,11 @@ class Phraser:
         slots.setdefault("p", self.pick(PREP))
         slots.setdefault("home", self.pick(HOME_PHRASES))
         slots.setdefault("both", self.pick(BOTH_WORDS))
+        slots.setdefault("grab", self.pick(GRAB_VERBS))
+        slots.setdefault("carry", self.pick(CARRY_VERBS))
+        slots.setdefault("push", self.pick(PUSH_VERBS))
+        slots.setdefault("give", self.pick(GIVE_VERBS))
+        slots.setdefault("arm", self.pick(ARM_WORDS[self.pick(["left", "right"])]))
         text = template.format(**slots)
         text = re.sub(r"\s+", " ", text).strip()
         # light surface variation: capitalisation and final punctuation

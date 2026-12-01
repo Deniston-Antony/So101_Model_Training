@@ -101,7 +101,7 @@
       <div>
         <div class="row">
           <input id="cmd" type="text" autocomplete="off" spellcheck="false"
-                 placeholder="e.g. move the left arm to the red cube and the right arm to the far right corner">
+                 placeholder="e.g. pick up the red cube and put it in the far left corner">
           <button id="run-btn" class="primary">Run</button>
           <button id="tstop-btn">Stop</button>
         </div>
@@ -121,7 +121,48 @@
     </div>
   </section>
 
-  <div class="grid-3">
+  <!-- ================================================================ real robot -->
+<section class="card" id="real-card">
+  <div class="card-head">
+    <h2>Real robot <span class="muted">· two physical SO-101 arms + 3 cameras</span></h2>
+    <div class="controls">
+      <label for="real-mode">Connect to</label>
+      <select id="real-mode">
+        <option value="mock">Simulated hardware (test without a robot)</option>
+        <option value="hardware">Physical robot (real_robot.json)</option>
+      </select>
+      <button id="real-connect" class="primary">Connect</button>
+      <button id="real-disconnect">Disconnect</button>
+      <button id="real-estop" class="danger" title="Freeze both arms where they are">STOP</button>
+      <button id="real-release" class="ghost">Release stop</button>
+    </div>
+  </div>
+  <div class="test-grid">
+    <div>
+      <div class="real-cam-wrap"><img id="real-img" alt="Overview camera of the real robot" width="640" height="480"><div id="real-clicks" class="real-clicks"></div></div>
+      <p id="real-cal-hint" class="small muted"></p>
+    </div>
+    <div>
+      <p id="real-state" class="small mono">Not connected.</p>
+      <div class="row">
+        <input id="real-cmd" type="text" autocomplete="off" placeholder="e.g. pick up the red cube">
+        <button id="real-run" class="primary">Run on robot</button>
+        <button id="real-stop">Stop</button>
+      </div>
+      <label class="small"><input type="checkbox" id="real-watch"> I am watching the robot and can reach the STOP button</label>
+      <h3 class="small">Self-training (no human needed)</h3>
+      <div class="row small">
+        <label for="real-eps">Attempts</label><input id="real-eps" type="number" value="20" min="1" max="500" style="width:5em">
+        <label for="real-beta">Teacher share</label><input id="real-beta" type="number" value="0.3" min="0" max="1" step="0.1" style="width:4em">
+        <button id="real-train">Start self-training</button>
+        <button id="real-cal" class="ghost">Calibrate camera</button>
+      </div>
+      <pre id="real-log" class="log small"></pre>
+    </div>
+  </div>
+</section>
+
+<div class="grid-3">
     <!-- ============================================================== resources -->
     <section class="card" id="res-card">
       <h2>Compute budget</h2>

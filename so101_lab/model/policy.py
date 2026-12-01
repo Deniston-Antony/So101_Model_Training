@@ -3,7 +3,8 @@
 Inputs  : global camera (3x96x128), left & right wrist cameras (3x64x64),
           12 joint positions, instruction tokens.
 Outputs : for each arm, a 1-second chunk of 10 future joint targets (relative to now),
-          plus auxiliary predictions (the arm's goal position and its mode: reach/home/hold).
+          plus auxiliary predictions: the arm's intent (reach / home / hold / pick / place / push),
+          the object or target point, the destination point and the object's orientation.
 
 Design (all parts are small):
   * Text encoder  - word embeddings + 2-layer transformer; two learned "arm queries"
@@ -35,12 +36,13 @@ class PolicyConfig:
     chunk: int = 10
     d_text: int = 64
     text_layers: int = 2
-    widths: tuple = (32, 48, 64)
+    widths: tuple = (32, 64, 96)
     heads: int = 2            # attention heads per arm and camera
     d_key: int = 32
     d_val: int = 32
-    d_hidden: int = 384
-    n_modes: int = 3
+    d_hidden: int = 512
+    n_modes: int = 6
+    n_aux: int = 8
 
     def to_dict(self):
         d = asdict(self)
@@ -50,6 +52,7 @@ class PolicyConfig:
     @staticmethod
     def from_dict(d):
         d = dict(d)
+        d.setdefault("n_aux", 3)  # checkpoints from before manipulation
         d["widths"] = tuple(d["widths"])
         return PolicyConfig(**d)
 
@@ -145,7 +148,7 @@ class TinyVLA(nn.Module):
         h = cfg.d_hidden
         self.head = nn.Sequential(nn.Linear(in_dim, h), nn.SiLU(), nn.LayerNorm(h),
                                   nn.Linear(h, h), nn.SiLU(),
-                                  nn.Linear(h, cfg.chunk * 6 + 3 + cfg.n_modes))
+                                  nn.Linear(h, cfg.chunk * 6 + cfg.n_aux + cfg.n_modes))
 
     def forward(self, images: dict, q_norm: torch.Tensor, tokens: torch.Tensor, return_maps: bool = False):
         cfg = self.cfg
@@ -196,7 +199,8 @@ class TinyVLA(nn.Module):
         out = torch.stack(outs, 1)  # (B, 2, ...)
         n = cfg.chunk * 6
         chunk = out[..., :n].view(b, 2, cfg.chunk, 6).permute(0, 2, 1, 3).reshape(b, cfg.chunk, 12)
-        res = {"chunk": chunk, "aux": out[..., n:n + 3], "mode": out[..., n + 3:]}
+        na = cfg.n_aux
+        res = {"chunk": chunk, "aux": out[..., n:n + na], "mode": out[..., n + na:]}
         if return_maps:
             res["maps"] = maps
             res["word_attn"] = word_attn

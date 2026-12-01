@@ -47,8 +47,17 @@ def _load_runner(policy_path: Path, kin=None, control: str = "goal", decay=0.35)
     return PolicyRunner(model, "cpu", ensemble_decay=decay, control=control, kin=kin), extra
 
 
+def prepare_eval_appearance(env, suite: str, index: int) -> None:
+    """Evaluation scenes look canonical, except the 'new_looks' suite (randomised, but fixed per episode)."""
+    if suite == "new_looks":
+        env.randomize_appearance(np.random.default_rng(9_000_000 + index), strength=1.0)
+    else:
+        env.restore_appearance()
+
+
 # ----------------------------------------------------------------------------- data worker
-def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: str, all_data: bool = False):
+def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: str, all_data: bool = False,
+                randomize: float = 0.8):
     try:
         _init_process(1, nice=5)
         from ..lang.grammar import Tokenizer
@@ -79,12 +88,17 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
                     continue
                 suite, index, control = job
                 runner.control = control
+                prepare_eval_appearance(env, suite, index)
                 task = eval_episode(env, suite, index)
                 rec = run_episode(env, task, tok.encode(task.text), policy=runner, beta=0.0, rng=rng, record=False)
                 out_q.put(("eval_result", wid, dict(suite=suite, index=index, control=control, text=task.text,
                                                     group=task.group, template=task.template, success=rec.success,
                                                     arm_ok=rec.arm_ok, dist=rec.final_dist, contact=rec.contact)))
                 continue
+            if rng.random() < randomize:
+                env.randomize_appearance(rng)
+            else:
+                env.restore_appearance()
             task, _ = new_episode(env, sampler, rng)
             tokens = tok.encode(task.text)
             t0 = time.time()
@@ -97,6 +111,15 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
                 if rec.contact and not rec.policy_driven:
                     continue
                 kind = ("dagger_" + runner.control) if rec.policy_driven else "expert"
+            elif task.manipulation:
+                # physics demo (contacts matter); half of them with small joint noise so the
+                # data also shows how the teacher recovers from errors (DART). Failed demos are dropped.
+                rec = run_episode(env, task, tokens, rng=rng, noise=0.02 if rng.random() < 0.5 else 0.0,
+                                  record_every=2)
+                t_kin += time.time() - t0
+                kind = "demo"
+                if not rec.success or len(rec) == 0:
+                    continue
             else:
                 rec = kinematic_samples(env, task, tokens, rng)
                 t_kin += time.time() - t0
@@ -135,8 +158,13 @@ def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir:
             def cb(t, env_, task_):
                 now = time.time()
                 last = runner.last if runner is not None else {}
-                preds = {a: last["aux"][i] for i, a in enumerate(ARMS)} if "aux" in last else None
-                targets = {a: (g.target if g.mode == "reach" else env_.home_tcp[a] if g.mode == "home" else None)
+                preds = None
+                if "aux" in last:
+                    modes_ = [int(np.argmax(last["mode_prob"][i])) for i in range(2)]
+                    preds = {a: (last["aux"][i][3:6] if modes_[i] in (4, 5) else last["aux"][i][:3])
+                             for i, a in enumerate(ARMS)}
+                targets = {a: (g.target if g.mode == "reach" else env_.home_tcp[a] if g.mode == "home"
+                               else g.dest if g.dest is not None else None)
                            for a, g in task_.goals.items()}
                 env_.set_markers(targets, preds)
                 if now - last_write[0] >= 0.09:
@@ -177,6 +205,7 @@ def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir:
                 except queue.Empty:
                     continue
                 runner.control = control
+                prepare_eval_appearance(env, suite, index)
                 task = eval_episode(env, suite, index)
                 rec = run_episode(env, task, tok.encode(task.text), policy=MapRunner(runner), beta=0.0,
                                   record=False, on_step=make_step_cb(task, suite, index, 0, 0.0))
@@ -204,6 +233,7 @@ def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir:
                         aborted = True  # stop, final evaluation, or newer final weights to score first
                         break
                     runner.control = control
+                    env.restore_appearance()
                     task = eval_episode(env, "seen", i)
                     tokens = tok.encode(task.text)
                     period = 0.0 if ctl.mode.value == MODE_PAUSE else step_period

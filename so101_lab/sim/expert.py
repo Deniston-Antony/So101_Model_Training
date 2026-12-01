@@ -65,3 +65,83 @@ class Expert:
     def converged(self, q12: np.ndarray, tol: float = 0.01) -> bool:
         goal = self.goals(q12)
         return bool(np.abs(goal - q12).max() < tol)
+
+
+# ----------------------------------------------------------------------------- manipulation
+N_AUX = 8  # per arm: p1 (object / reach target, 3), p2 (destination, 3), sin(4 yaw), cos(4 yaw)
+
+
+def yaw_feature(shape: str | None, yaw: float) -> np.ndarray:
+    if shape != "cube":
+        return np.zeros(2)  # round objects: any grasp angle works
+    return np.array([np.sin(4 * yaw), np.cos(4 * yaw)])
+
+
+def handover_ready(env, goal) -> bool:
+    """The receiving arm may start once the giver has set the object down and backed off."""
+    from ..lang.tasks import HANDOVER_XY
+    c = env.obj_pos(goal.obj)
+    if np.hypot(*(c[:2] - HANDOVER_XY)) > 0.03 or c[2] > 0.06:
+        return False
+    if env.held(goal.receive_from, goal.obj):
+        return False
+    t = env.tcp(goal.receive_from)
+    return bool(t[2] > 0.075 or np.hypot(*(t[:2] - c[:2])) > 0.09)
+
+
+class TaskExpert(Expert):
+    """Privileged teacher for every task type (reaching and manipulation).
+
+    label(env) returns the training targets for the current state: a 10-step chunk of joint
+    targets, each arm's current intent (mode) and the points the network must predict.
+    """
+
+    def __init__(self, task: Task, kin):
+        super().__init__(task)
+        from .skills import SkillController
+        self.sk = SkillController(kin)
+        self._anchor: dict = {}
+
+    def arm_label(self, env, arm: str, q6: np.ndarray, tcp_start: dict):
+        from ..lang.tasks import MODES
+        from .skills import ArmState, SkillTarget
+        g = self.task.goals[arm]
+        if g.mode in ("reach", "home", "hold"):
+            if g.mode == "reach":
+                p = g.target
+                goal = g.q_goal
+            elif g.mode == "home":
+                p = env.home_tcp[arm]
+                goal = g.q_goal
+            else:
+                p = tcp_start[arm]
+                goal = self._anchor.setdefault(arm, q6.copy())  # hold the starting pose (no sag creep)
+            return goal, MODES.index(g.mode), np.r_[p, p, 0.0, 0.0]
+        name = g.obj
+        c = env.obj_pos(name)
+        shape = name.split("_")[1]
+        yaw = env.obj_yaw(name)
+        aux = np.r_[c, g.dest, yaw_feature(shape, yaw)]
+        if g.receive_from is not None and not env.held(arm, name) and not handover_ready(env, g):
+            return self._anchor.setdefault(arm, q6.copy()), MODES.index("hold"), aux
+        st = ArmState(q6, env.tcp(arm), env.held(arm, name))
+        goal = self.sk.goal(arm, st, SkillTarget(g.mode, c, yaw, g.dest, shape != "cube"))
+        return goal, MODES.index(g.mode), aux
+
+    def label(self, env, q12: np.ndarray, tcp_start: dict, horizon: int = CHUNK):
+        goals, modes, aux = [], [], []
+        for i, a in enumerate(ARMS):
+            gq, m, x = self.arm_label(env, a, q12[6 * i:6 * i + 6], tcp_start)
+            goals.append(gq)
+            modes.append(m)
+            aux.append(x)
+        chunk = np.zeros((horizon, 12))
+        q = q12.copy()
+        for k in range(horizon):
+            nxt = q.copy()
+            for i in range(2):
+                s = slice(6 * i, 6 * i + 6)
+                nxt[s] = goals[i] if modes[i] == 2 else _arm_step(q[s], goals[i])
+            q = nxt
+            chunk[k] = q
+        return chunk, np.array(modes, np.int8), np.stack(aux).astype(np.float32)

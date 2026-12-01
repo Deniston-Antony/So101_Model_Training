@@ -30,6 +30,7 @@ class SceneObject:
     color: str
     shape: str
     pos: np.ndarray    # centre (x, y, z)
+    yaw: float = 0.0
 
     @property
     def top(self) -> float:
@@ -66,7 +67,8 @@ def sample_layout(rng: np.random.Generator, n_min: int = 3, n_max: int = 6,
                 continue
             if all(np.hypot(x - o.pos[0], y - o.pos[1]) >= min_sep for o in objs):
                 objs.append(SceneObject(f"{color}_{shape}", color, shape,
-                                        np.array([x, y, OBJ_HEIGHT[shape] / 2])))
+                                        np.array([x, y, OBJ_HEIGHT[shape] / 2]),
+                                        float(rng.uniform(-np.pi / 4, np.pi / 4))))
                 break
     return Layout(objs)
 
@@ -94,6 +96,7 @@ class BimanualEnv:
         self._opt_policy = mujoco.MjvOption()
         self._opt_display = mujoco.MjvOption()
         self._opt_display.geomgroup[scene.MARKER_GROUP] = 1
+        self._appearance0 = self._appearance_state()
         self.home_tcp = {}
         q = np.concatenate([HOME_Q, HOME_Q])
         self.set_q(q)
@@ -122,11 +125,77 @@ class BimanualEnv:
 
     def set_layout(self, layout: Layout) -> None:
         self.layout = layout
-        for name, mid in self.h.obj_mocap.items():
-            self.data.mocap_pos[mid] = [0.0, 0.0, scene.PARK_Z]
+        names = list(self.h.obj_qpos)
+        for i, name in enumerate(names):  # park unused objects on the hidden shelf, spaced apart
+            self._set_obj(name, [-2.5 + 0.1 * (i % 40), -2.5 + 0.1 * (i // 40), scene.PARK_Z + 0.03])
         for o in layout.objects:
-            self.data.mocap_pos[self.h.obj_mocap[o.name]] = o.pos
+            self._set_obj(o.name, o.pos, o.yaw)
         mujoco.mj_forward(self.model, self.data)
+
+    def _set_obj(self, name: str, pos, yaw: float = 0.0) -> None:
+        a = self.h.obj_qpos[name]
+        self.data.qpos[a:a + 3] = pos
+        self.data.qpos[a + 3:a + 7] = [np.cos(yaw / 2), 0, 0, np.sin(yaw / 2)]
+        d = self.h.obj_dof[name]
+        self.data.qvel[d:d + 6] = 0
+
+    def obj_pos(self, name: str) -> np.ndarray:
+        return self.data.xpos[self.h.obj_body[name]].copy()
+
+    def obj_yaw(self, name: str) -> float:
+        m = self.data.xmat[self.h.obj_body[name]].reshape(3, 3)
+        return float(np.arctan2(m[1, 0], m[0, 0]))
+
+    def sync_layout(self) -> None:
+        """Refresh layout object positions from the physics (objects move when manipulated)."""
+        for o in self.layout.objects:
+            o.pos = self.obj_pos(o.name)
+            o.yaw = self.obj_yaw(o.name)
+
+    def held(self, arm: str, name: str) -> bool:
+        """True when both finger pads of `arm` touch object `name` (a real grasp)."""
+        pf, pm = self.h.pads[arm]
+        body = self.h.obj_body[name]
+        touch = set()
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            g1, g2 = c.geom1, c.geom2
+            for a, b in ((g1, g2), (g2, g1)):
+                if a in (pf, pm) and self.model.geom_bodyid[b] == body:
+                    touch.add(a)
+        if len(touch) == 2:
+            return True
+        # lifted off its support and right at the fingertips: still in the hand
+        if len(touch) == 1 and self.data.qpos[self.h.qpos_adr[arm][5]] < 0.9:
+            p = self.obj_pos(name)
+            return bool(np.linalg.norm(p - self.tcp(arm)) < 0.045 and not self._supported(name))
+        return False
+
+    def _supported(self, name: str) -> bool:
+        """Object rests on the table or on another object."""
+        body = self.h.obj_body[name]
+        table = self.model.geom("table").id
+        objs = set(self.h.obj_body.values())
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            b1, b2 = self.model.geom_bodyid[c.geom1], self.model.geom_bodyid[c.geom2]
+            if body in (b1, b2):
+                other_geom = c.geom2 if b1 == body else c.geom1
+                other_body = b2 if b1 == body else b1
+                if other_geom == table or other_body in objs:
+                    return True
+        return False
+
+    def holder(self, name: str) -> str | None:
+        for a in ARMS:
+            if self.held(a, name):
+                return a
+        return None
+
+    def settle(self, steps: int = 60) -> None:
+        """Let freshly placed objects come to rest with the arms holding position."""
+        for _ in range(steps):
+            mujoco.mj_step(self.model, self.data)
 
     def set_markers(self, targets: dict | None = None, preds: dict | None = None) -> None:
         for a in ARMS:
@@ -140,6 +209,61 @@ class BimanualEnv:
         self.set_layout(layout)
         self.set_markers()
         self.set_q(self.clip_q(q12))
+
+    # ------------------------------------------------------------------ appearance randomisation
+    def _appearance_state(self) -> dict:
+        m = self.model
+        return dict(mat_rgba=m.mat_rgba.copy(), light_diffuse=m.light_diffuse.copy(), light_dir=m.light_dir.copy(),
+                    cam_pos=m.cam_pos.copy(), cam_quat=m.cam_quat.copy(), cam_fovy=m.cam_fovy.copy(),
+                    light_ambient=m.light_ambient.copy())
+
+    def restore_appearance(self) -> None:
+        a = self._appearance0
+        m = self.model
+        m.mat_rgba[:] = a["mat_rgba"]
+        m.light_diffuse[:] = a["light_diffuse"]
+        m.light_dir[:] = a["light_dir"]
+        m.light_ambient[:] = a["light_ambient"]
+        m.cam_pos[:] = a["cam_pos"]
+        m.cam_quat[:] = a["cam_quat"]
+        m.cam_fovy[:] = a["cam_fovy"]
+
+    def randomize_appearance(self, rng: np.random.Generator, strength: float = 1.0) -> None:
+        """Domain randomisation for sim-to-real: lighting, surface colours, object shades and
+        small camera pose / field-of-view errors. Object colours keep their hue (the names must
+        stay true), only brightness and saturation vary."""
+        self.restore_appearance()
+        m = self.model
+        a = self._appearance0
+        k = strength
+        for i in range(m.nmat):
+            name = m.material(i).name
+            base = a["mat_rgba"][i, :3]
+            if name.startswith("obj_"):
+                gain = 1.0 + k * rng.uniform(-0.18, 0.12)
+                grey = base.mean()
+                sat = 1.0 + k * rng.uniform(-0.2, 0.1)
+                rgb = np.clip((grey + (base - grey) * sat) * gain, 0, 1)
+            elif name in ("table_mat", "mat_mat", "floor_mat", "line_mat"):
+                rgb = np.clip(base + k * rng.uniform(-0.12, 0.12, 3), 0, 1)
+            else:  # robot parts: graphite to light grey
+                rgb = np.clip(base * (1.0 + k * rng.uniform(-0.3, 0.6)), 0, 1)
+            m.mat_rgba[i, :3] = rgb
+        m.light_diffuse[:] = np.clip(a["light_diffuse"] * (1.0 + k * rng.uniform(-0.35, 0.3, (m.nlight, 1))), 0, 1)
+        m.light_ambient[:] = np.clip(a["light_ambient"] + k * rng.uniform(0.0, 0.15, (m.nlight, 1)), 0, 1)
+        d = a["light_dir"] + k * rng.normal(0, 0.15, a["light_dir"].shape)
+        m.light_dir[:] = d / np.linalg.norm(d, axis=1, keepdims=True)
+        g = self.h.cam["global"]
+        m.cam_pos[g] = a["cam_pos"][g] + k * rng.normal(0, 0.012, 3)
+        dq = np.r_[1.0, k * rng.normal(0, 0.012, 3)]
+        dq /= np.linalg.norm(dq)
+        qn = np.zeros(4)
+        mujoco.mju_mulQuat(qn, a["cam_quat"][g], dq)
+        m.cam_quat[g] = qn
+        m.cam_fovy[g] = a["cam_fovy"][g] * (1.0 + k * rng.uniform(-0.04, 0.04))
+        for arm in ARMS:  # wrist cameras: small mounting errors
+            c = self.h.cam[arm]
+            m.cam_pos[c] = a["cam_pos"][c] + k * rng.normal(0, 0.003, 3)
 
     # ------------------------------------------------------------------ control
     def step(self, target_q12: np.ndarray) -> None:

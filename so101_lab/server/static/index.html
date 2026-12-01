@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SO-101 Bimanual Language Lab</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="viz-root">
+<header class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true"></span>
+    <div>
+      <h1>SO-101 Bimanual Language Lab</h1>
+      <p class="sub">Two SO-101 arms · 3 cameras · text instructions · TinyVLA policy · MuJoCo</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <div id="run-pill" class="pill">no run</div>
+    <button id="theme-btn" class="ghost" title="Switch light / dark">Theme</button>
+  </div>
+</header>
+
+<main>
+  <!-- ================================================================ pipeline -->
+  <section class="card" id="pipeline-card">
+    <div class="card-head">
+      <h2>Training pipeline</h2>
+      <div class="controls">
+        <label for="preset">Preset</label>
+        <select id="preset"></select>
+        <button id="start-btn" class="primary">Start training</button>
+        <button id="stop-btn">Stop</button>
+        <button id="resume-btn" hidden>Resume</button>
+      </div>
+    </div>
+    <p id="preset-desc" class="muted small"></p>
+    <ol id="stepper" class="stepper"></ol>
+    <div class="overall">
+      <div class="meter big" role="progressbar" aria-label="Overall progress" aria-valuemin="0" aria-valuemax="100">
+        <div class="meter-fill" id="overall-fill"></div>
+      </div>
+      <div class="overall-text"><strong id="overall-pct">0%</strong><span id="overall-eta" class="muted"></span></div>
+    </div>
+    <div class="kpis" id="kpis"></div>
+    <p id="status-msg" class="muted small mono"></p>
+  </section>
+
+  <div class="grid-2">
+    <!-- ============================================================== live view -->
+    <section class="card" id="live-card">
+      <div class="card-head">
+        <h2>Simulation <span class="muted">(MuJoCo, live)</span></h2>
+        <div class="seg" role="tablist" aria-label="Live source">
+          <button id="src-train" class="seg-btn active" role="tab">Training evaluation</button>
+          <button id="src-test" class="seg-btn" role="tab">Test console</button>
+        </div>
+      </div>
+      <div class="sim-wrap">
+        <img id="display-img" alt="MuJoCo render of the two SO-101 arms" width="640" height="400">
+        <div id="sim-overlay" class="sim-overlay"></div>
+      </div>
+      <img id="strip-img" class="strip" alt="Policy cameras: global, left wrist, right wrist, with attention" width="640" height="192">
+      <div class="strip-labels small muted"><span>Global camera</span><span>Left wrist</span><span>Right wrist</span></div>
+      <div class="legend-row small">
+        <span class="key"><i class="sw sw-left"></i>Left arm attention / prediction</span>
+        <span class="key"><i class="sw sw-right"></i>Right arm attention / prediction</span>
+        <span class="key"><i class="sw sw-target"></i>Expected target</span>
+      </div>
+      <div id="instr" class="instr"></div>
+      <div id="modes" class="modes"></div>
+      <div id="episode-hist" class="episode-hist small"></div>
+    </section>
+
+    <!-- ============================================================== metrics -->
+    <section class="card" id="metrics-card">
+      <div class="card-head">
+        <h2>Training progress</h2>
+        <button id="table-btn" class="ghost small-btn" aria-pressed="false">Table view</button>
+      </div>
+      <figure class="chart" id="chart-success"><figcaption><strong>Task success rate</strong><span class="muted"> · evaluation episodes, % solved</span></figcaption><div class="plot"></div><div class="table-view" hidden></div></figure>
+      <figure class="chart" id="chart-loss"><figcaption><strong>Loss</strong><span class="muted"> · training vs held-out validation</span></figcaption><div class="plot"></div><div class="table-view" hidden></div></figure>
+      <div class="grid-2 tight">
+        <figure class="chart small-chart" id="chart-act"><figcaption><strong>Next-action error</strong><span class="muted"> · mrad</span></figcaption><div class="plot"></div><div class="table-view" hidden></div></figure>
+        <figure class="chart small-chart" id="chart-aux"><figcaption><strong>Target-localisation error</strong><span class="muted"> · cm</span></figcaption><div class="plot"></div><div class="table-view" hidden></div></figure>
+      </div>
+    </section>
+  </div>
+
+  <!-- ================================================================ test console -->
+  <section class="card" id="test-card">
+    <div class="card-head">
+      <h2>Test console <span class="muted">· give the robot a text instruction</span></h2>
+      <div class="controls">
+        <label for="model-sel">Model</label>
+        <select id="model-sel"></select>
+        <button id="viewer-btn" title="Open MuJoCo's own 3D viewer window on this computer">Open MuJoCo viewer</button>
+      </div>
+    </div>
+    <div class="test-grid">
+      <div>
+        <div class="row">
+          <input id="cmd" type="text" autocomplete="off" spellcheck="false"
+                 placeholder="e.g. move the left arm to the red cube and the right arm to the far right corner">
+          <button id="run-btn" class="primary">Run</button>
+          <button id="tstop-btn">Stop</button>
+        </div>
+        <div class="row small">
+          <span class="muted">Controller:</span>
+          <label title="The network picks each arm's intent and 3-D target from the cameras + text; IK and a smooth controller move the arm there"><input type="radio" name="ctrl" value="goal" checked> TinyVLA · goal read-out</label>
+          <label title="The network's joint-angle action chunks are executed directly"><input type="radio" name="ctrl" value="chunk"> TinyVLA · end-to-end joints</label>
+          <label title="Privileged scripted teacher, for comparison"><input type="radio" name="ctrl" value="expert"> Scripted expert</label>
+          <span class="spacer"></span>
+          <button id="scene-btn" class="ghost">New random scene</button>
+          <button id="home-btn" class="ghost">Both arms home</button>
+        </div>
+        <div id="objects" class="objects"></div>
+        <div id="suggest" class="suggest"></div>
+      </div>
+      <div id="result" class="result muted">Run a command to see the result here.</div>
+    </div>
+  </section>
+
+  <div class="grid-3">
+    <!-- ============================================================== resources -->
+    <section class="card" id="res-card">
+      <h2>Compute budget</h2>
+      <p class="muted small" id="res-note"></p>
+      <ul class="meter-list" id="meters"></ul>
+      <div id="cpu-cores" class="cores"></div>
+    </section>
+    <!-- ============================================================== data -->
+    <section class="card" id="data-card">
+      <h2>Simulation data</h2>
+      <dl class="facts" id="data-facts"></dl>
+    </section>
+    <!-- ============================================================== model card -->
+    <section class="card" id="model-card">
+      <h2>TinyVLA model</h2>
+      <dl class="facts" id="model-facts"></dl>
+    </section>
+  </div>
+
+  <!-- ================================================================ final results -->
+  <section class="card" id="final-card">
+    <div class="card-head"><h2>Final evaluation</h2><span class="muted small" id="final-note"></span></div>
+    <div id="final" class="final"><p class="muted">Appears when the pipeline reaches its final evaluation stage.</p></div>
+  </section>
+
+  <!-- ================================================================ language -->
+  <section class="card" id="lang-card">
+    <div class="card-head">
+      <h2>Instruction language <span class="muted">· generated from this project's own words and templates</span></h2>
+      <button id="ex-btn" class="ghost">More examples</button>
+    </div>
+    <div id="lang-summary" class="small muted"></div>
+    <div class="examples" id="examples"></div>
+  </section>
+
+  <div class="grid-2">
+    <section class="card" id="runs-card">
+      <h2>Runs</h2>
+      <table class="runs"><thead><tr><th>Run</th><th>Preset</th><th>State</th><th class="num">Progress</th><th class="num">Success</th><th></th></tr></thead><tbody id="runs-body"></tbody></table>
+    </section>
+    <section class="card" id="log-card">
+      <h2>Log</h2>
+      <pre id="log" class="log"></pre>
+    </section>
+  </div>
+</main>
+<div id="tooltip" class="tooltip" role="status" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

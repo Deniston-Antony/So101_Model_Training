@@ -1,0 +1,226 @@
+"""Worker processes: simulation data generation, DAgger rollouts, evaluation and live view.
+
+All workers render with MuJoCo's EGL backend on the GPU and run the (tiny) policy on CPU
+with one thread, so the four allotted CPU cores are shared without oversubscription.
+"""
+from __future__ import annotations
+
+import os
+import queue
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+
+MODE_EXPERT, MODE_DAGGER, MODE_EVAL, MODE_PAUSE = 0, 1, 2, 3
+MODE_NAMES = {MODE_EXPERT: "expert demos", MODE_DAGGER: "DAgger rollouts", MODE_EVAL: "final evaluation",
+              MODE_PAUSE: "paused"}
+
+
+class Control:
+    """Shared control block between the pipeline and its workers."""
+
+    def __init__(self, ctx):
+        self.mode = ctx.Value("i", MODE_EXPERT)
+        self.beta = ctx.Value("d", 1.0)
+        self.version = ctx.Value("i", -1)
+        self.iteration = ctx.Value("i", 0)
+        self.stop = ctx.Event()
+
+
+def _init_process(threads: int = 1, nice: int = 0):
+    os.environ.setdefault("MUJOCO_GL", "egl")
+    if nice:
+        try:
+            os.nice(nice)
+        except OSError:
+            pass
+    import torch
+    torch.set_num_threads(threads)
+    torch.set_num_interop_threads(1)
+
+
+def _load_runner(policy_path: Path, kin=None, control: str = "goal", decay=0.35):
+    from ..model.runner import PolicyRunner, load_policy
+    model, extra = load_policy(policy_path, "cpu")
+    return PolicyRunner(model, "cpu", ensemble_decay=decay, control=control, kin=kin), extra
+
+
+# ----------------------------------------------------------------------------- data worker
+def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: str, all_data: bool = False):
+    try:
+        _init_process(1, nice=5)
+        from ..lang.grammar import Tokenizer
+        from ..lang.tasks import TaskSampler
+        from ..rollout import eval_episode, kinematic_samples, new_episode, run_episode
+        from ..sim.env import BimanualEnv
+
+        rng = np.random.default_rng(seed)
+        env = BimanualEnv(render_policy=True, seed=seed)
+        tok = Tokenizer()
+        sampler = TaskSampler(rng, env.kin, all_data=all_data)
+        runner, version = None, -1
+        policy_path = Path(policy_path)
+        t_kin, t_dagger = 0.0, 0.0
+        out_q.put(("hello", wid, os.getpid()))
+        while not ctl.stop.is_set():
+            mode = ctl.mode.value
+            if mode == MODE_PAUSE:
+                time.sleep(0.2)
+                continue
+            if mode in (MODE_DAGGER, MODE_EVAL) and ctl.version.value != version and policy_path.exists():
+                runner, extra = _load_runner(policy_path, env.kin)
+                version = ctl.version.value
+            if mode == MODE_EVAL:
+                try:
+                    job = job_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                suite, index, control = job
+                runner.control = control
+                task = eval_episode(env, suite, index)
+                rec = run_episode(env, task, tok.encode(task.text), policy=runner, beta=0.0, rng=rng, record=False)
+                out_q.put(("eval_result", wid, dict(suite=suite, index=index, control=control, text=task.text,
+                                                    group=task.group, template=task.template, success=rec.success,
+                                                    arm_ok=rec.arm_ok, dist=rec.final_dist, contact=rec.contact)))
+                continue
+            task, _ = new_episode(env, sampler, rng)
+            tokens = tok.encode(task.text)
+            t0 = time.time()
+            # DAgger: ~20 % of the worker's time rolls out the learner (physics), the rest makes
+            # fresh kinematic expert demos (keeps scene diversity high, prevents overfitting).
+            if mode == MODE_DAGGER and runner is not None and t_dagger <= 0.25 * t_kin:
+                runner.control = "goal" if rng.random() < 0.5 else "chunk"
+                rec = run_episode(env, task, tokens, policy=runner, beta=ctl.beta.value, rng=rng)
+                t_dagger += time.time() - t0
+                if rec.contact and not rec.policy_driven:
+                    continue
+                kind = ("dagger_" + runner.control) if rec.policy_driven else "expert"
+            else:
+                rec = kinematic_samples(env, task, tokens, rng)
+                t_kin += time.time() - t0
+                kind = "kinematic"
+                if len(rec) == 0:
+                    continue
+            meta = dict(group=task.group, n=len(rec), success=rec.success, policy=rec.policy_driven, kind=kind,
+                        contact=rec.contact, version=version)
+            out_q.put(("episode", wid, rec.arrays(tokens), meta))
+        env.close()
+    except Exception:
+        out_q.put(("error", wid, traceback.format_exc()))
+
+
+# ----------------------------------------------------------------------------- evaluator
+def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir: str,
+              suite_sizes: dict, step_period: float = 0.05):
+    """Scores every published checkpoint on fixed episodes and streams the live view."""
+    try:
+        _init_process(1, nice=2)
+        from ..lang.grammar import Tokenizer
+        from ..rollout import eval_episode, judge, run_episode
+        from ..sim.env import BimanualEnv
+        from ..sim.scene import ARMS
+        from ..viz import camera_strip, write_live
+
+        env = BimanualEnv(render_policy=True, render_display=True, seed=seed)
+        tok = Tokenizer()
+        policy_path, live_dir = Path(policy_path), Path(live_dir)
+        runner, version, extra = None, -1, {}
+        out_q.put(("hello", "eval", os.getpid()))
+        history: list[dict] = []
+        last_write = [0.0]
+
+        def make_step_cb(task, suite, idx, n_eps, period):
+            def cb(t, env_, task_):
+                now = time.time()
+                last = runner.last if runner is not None else {}
+                preds = {a: last["aux"][i] for i, a in enumerate(ARMS)} if "aux" in last else None
+                targets = {a: (g.target if g.mode == "reach" else env_.home_tcp[a] if g.mode == "home" else None)
+                           for a, g in task_.goals.items()}
+                env_.set_markers(targets, preds)
+                if now - last_write[0] >= 0.09:
+                    last_write[0] = now
+                    obs = env_.observe()
+                    strip = camera_strip(obs, last.get("maps"))
+                    meta = dict(source="training-eval", text=task_.text, group=task_.group, step=t + 1,
+                                control=runner.control if runner is not None else None,
+                                suite=suite, episode=idx + 1, episodes=n_eps, version=version,
+                                iteration=extra.get("iteration"), goals=task_.summary(),
+                                modes={a: [round(float(x), 3) for x in last["mode_prob"][i]] for i, a in enumerate(ARMS)}
+                                if "mode_prob" in last else None,
+                                word_attn=last["word_attn"].round(3).tolist() if "word_attn" in last else None,
+                                words=tok.normalize(task_.text)[0], history=history[-12:], time=now)
+                    write_live(live_dir, env_.render_display(), strip, meta)
+                if period > 0:
+                    time.sleep(max(0.0, period - (time.time() - now)))
+            return cb
+
+        class MapRunner:
+            """Ask the policy for attention maps too (only the evaluator visualises them)."""
+            def __init__(self, r):
+                self.r = r
+            def reset(self):
+                self.r.reset()
+            def __call__(self, obs, tokens):
+                return self.r.act(obs, tokens, want_maps=True)[None, :]
+
+        while not ctl.stop.is_set():
+            mode = ctl.mode.value
+            if mode == MODE_EVAL:
+                # help with the final evaluation, still streaming the live view
+                if ctl.version.value != version and policy_path.exists():
+                    runner, extra = _load_runner(policy_path, env.kin)
+                    version = ctl.version.value
+                try:
+                    suite, index, control = job_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                runner.control = control
+                task = eval_episode(env, suite, index)
+                rec = run_episode(env, task, tok.encode(task.text), policy=MapRunner(runner), beta=0.0,
+                                  record=False, on_step=make_step_cb(task, suite, index, 0, 0.0))
+                out_q.put(("eval_result", "eval", dict(suite=suite, index=index, control=control, text=task.text,
+                                                       group=task.group,
+                                                       template=task.template, success=rec.success,
+                                                       arm_ok=rec.arm_ok, dist=rec.final_dist, contact=rec.contact)))
+                history.append(dict(text=task.text, success=rec.success))
+                continue
+            if not policy_path.exists() or ctl.version.value < 0:
+                time.sleep(0.5)
+                continue
+            if ctl.version.value != version:
+                runner, extra = _load_runner(policy_path, env.kin)
+                version = ctl.version.value
+            results = {"goal": [], "chunk": []}
+            n_seen = suite_sizes.get("seen", 24)
+            n_total = 2 * n_seen
+            k = 0
+            aborted = False
+            for i in range(n_seen):
+                for control in ("goal", "chunk"):
+                    if ctl.stop.is_set() or ctl.mode.value == MODE_EVAL or \
+                            (ctl.mode.value == MODE_PAUSE and ctl.version.value != version):
+                        aborted = True  # stop, final evaluation, or newer final weights to score first
+                        break
+                    runner.control = control
+                    task = eval_episode(env, "seen", i)
+                    tokens = tok.encode(task.text)
+                    period = 0.0 if ctl.mode.value == MODE_PAUSE else step_period
+                    rec = run_episode(env, task, tokens, policy=MapRunner(runner), beta=0.0, record=False,
+                                      on_step=make_step_cb(task, "seen", k, n_total, period))
+                    k += 1
+                    results[control].append(rec.success)
+                    history.append(dict(text=task.text, success=rec.success, control=control))
+                if aborted:
+                    break
+            if not aborted:
+                out_q.put(("eval", "eval", dict(version=version, iteration=extra.get("iteration"),
+                                                stage=extra.get("stage"),
+                                                success_seen_goal=float(np.mean(results["goal"])),
+                                                success_seen_chunk=float(np.mean(results["chunk"])),
+                                                success_seen=float(max(np.mean(results["goal"]), np.mean(results["chunk"]))),
+                                                episodes=n_seen, version_evaluated=version)))
+        env.close()
+    except Exception:
+        out_q.put(("error", "eval", traceback.format_exc()))

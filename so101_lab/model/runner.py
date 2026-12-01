@@ -1,0 +1,198 @@
+"""Preprocessing, normalisation, checkpoint I/O and closed-loop execution of TinyVLA."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from ..sim.env import HOME_Q
+from ..sim.expert import CHUNK, G_STEP, V_STEP
+from .policy import PolicyConfig, TinyVLA
+
+Q_CENTER = np.concatenate([HOME_Q, HOME_Q]).astype(np.float32)
+Q_SCALE = np.array([0.8, 0.8, 0.8, 0.8, 0.5, 0.5] * 2, dtype=np.float32)
+AUX_CENTER = np.array([0.22, 0.0, 0.09], dtype=np.float32)
+AUX_SCALE = np.array([0.12, 0.25, 0.04], dtype=np.float32)
+
+
+def chunk_scale(horizon: int = CHUNK) -> np.ndarray:
+    """(horizon, 12) scale that maps expert chunk deltas into roughly [-1, 1]."""
+    k = np.arange(1, horizon + 1, dtype=np.float32)[:, None]
+    arm = V_STEP * k * np.ones((1, 5), np.float32)
+    grip = np.minimum(G_STEP * k, 0.9) * np.ones((1, 1), np.float32)
+    one = np.concatenate([arm, grip], 1)
+    return np.concatenate([one, one], 1)
+
+
+CHUNK_SCALE = chunk_scale()
+
+
+def images_to_tensor(batch: dict, device, augment: bool = False) -> dict:
+    """uint8 HWC images -> normalised float CHW, optional random shift + brightness/contrast."""
+    out = {}
+    for cam in ("global", "left", "right"):
+        x = batch[cam]
+        if not torch.is_tensor(x):
+            x = torch.from_numpy(np.ascontiguousarray(x))
+        x = x.to(device, non_blocking=True)
+        if x.dim() == 3:
+            x = x.unsqueeze(0)
+        x = x.permute(0, 3, 1, 2).float().div_(255.0)
+        if augment:
+            # photometric jitter only: the cameras are fixed, so the absolute image position
+            # of an object is exactly the cue the model needs (no random shifts/crops)
+            b = x.shape[0]
+            gain = 1.0 + 0.12 * (torch.rand(b, 1, 1, 1, device=x.device) * 2 - 1)
+            bias = 0.06 * (torch.rand(b, 1, 1, 1, device=x.device) * 2 - 1)
+            mean = x.mean(dim=(1, 2, 3), keepdim=True)
+            x = ((x - mean) * gain + mean + bias).clamp_(0, 1)
+        out[cam] = (x - 0.5) / 0.25
+    return out
+
+
+def q_to_tensor(q, device) -> torch.Tensor:
+    q = torch.as_tensor(q, dtype=torch.float32, device=device)
+    if q.dim() == 1:
+        q = q.unsqueeze(0)
+    return (q - torch.as_tensor(Q_CENTER, device=device)) / torch.as_tensor(Q_SCALE, device=device)
+
+
+# ------------------------------------------------------------------------- checkpoints
+def save_policy(path: Path, model: TinyVLA, extra: dict | None = None) -> None:
+    """Atomic save of weights + config (fp32 .pt), used to hand weights to other processes."""
+    path = Path(path)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save({"config": model.cfg.to_dict(), "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                "extra": extra or {}}, tmp)
+    os.replace(tmp, path)
+
+
+def load_policy(path: Path, device="cpu") -> tuple[TinyVLA, dict]:
+    path = Path(path)
+    if path.suffix == ".safetensors":
+        from safetensors.torch import load_file
+        meta = json.loads(path.with_suffix(".json").read_text())
+        cfg = PolicyConfig.from_dict(meta["config"])
+        model = TinyVLA(cfg)
+        sd = {k: v.float() for k, v in load_file(str(path)).items()}
+        model.load_state_dict(sd)
+        extra = meta
+    else:
+        ck = torch.load(path, map_location="cpu", weights_only=False)
+        model = TinyVLA(PolicyConfig.from_dict(ck["config"]))
+        model.load_state_dict(ck["state_dict"])
+        extra = ck.get("extra", {})
+    return model.to(device).eval(), extra
+
+
+def export_safetensors(model: TinyVLA, path: Path, meta: dict) -> int:
+    from safetensors.torch import save_file
+    path = Path(path)
+    sd = {k: v.detach().cpu().half().contiguous() for k, v in model.state_dict().items()}
+    save_file(sd, str(path))
+    full = dict(meta)
+    full["config"] = model.cfg.to_dict()
+    path.with_suffix(".json").write_text(json.dumps(full, indent=2))
+    return path.stat().st_size
+
+
+# ------------------------------------------------------------------------- closed loop
+class PolicyRunner:
+    """Runs TinyVLA in closed loop.
+
+    control="chunk": end-to-end - execute the predicted joint chunks (temporal ensembling).
+    control="goal" : the network's intent head (reach / home / hold) and 3-D target head pick
+                     each arm's goal from the cameras + text; inverse kinematics turns the
+                     target into joint angles and the same smooth controller as the teacher
+                     drives the arm there. Re-estimated every step (closed loop).
+    """
+
+    def __init__(self, model: TinyVLA, device="cpu", ensemble_decay: float = 0.35, control: str = "chunk",
+                 kin=None, target_smoothing: float = 0.5):
+        self.model = model.eval()
+        self.device = torch.device(device)
+        self.decay = ensemble_decay
+        self.scale = torch.as_tensor(CHUNK_SCALE, device=self.device)
+        self.history: list[tuple[int, np.ndarray]] = []
+        self.t = 0
+        self.last = {}
+        self.control = control
+        self.kin = kin
+        self.smooth = target_smoothing
+        self._tgt = {}
+
+    def reset(self):
+        self.history.clear()
+        self.t = 0
+        self.last = {}
+        self._tgt = {}
+
+    def _goal_action(self, obs: dict, res: dict) -> np.ndarray:
+        from ..sim.env import GRIPPER_CLOSED, GRIPPER_OPEN
+        from ..sim.expert import _arm_step
+        q = obs["q"]
+        out = q.copy()
+        for i, arm in enumerate(("left", "right")):
+            s = slice(6 * i, 6 * i + 6)
+            mode = int(np.argmax(res["mode_prob"][i]))
+            if mode == 2:          # hold: keep still
+                self._tgt.pop(arm, None)
+                continue
+            if mode == 1:          # home
+                goal = HOME_Q.copy()
+                goal[5] = GRIPPER_CLOSED
+                self._tgt.pop(arm, None)
+            else:                  # reach the predicted 3-D target
+                p = res["aux"][i].astype(np.float64)
+                prev = self._tgt.get(arm)
+                p = p if prev is None else self.smooth * prev + (1 - self.smooth) * p
+                self._tgt[arm] = p
+                qg, err, _ = self.kin.solve(arm, p, q[s])
+                if qg is None:
+                    continue
+                goal = qg.copy()
+                goal[4], goal[5] = 0.0, GRIPPER_OPEN
+            out[s] = _arm_step(q[s], goal)
+        return out
+
+    @torch.inference_mode()
+    def predict(self, obs: dict, tokens: np.ndarray, want_maps: bool = False) -> dict:
+        imgs = images_to_tensor({k: obs[k] for k in ("global", "left", "right")}, self.device)
+        qn = q_to_tensor(obs["q"], self.device)
+        tok = torch.as_tensor(np.asarray(tokens, dtype=np.int64), device=self.device).unsqueeze(0)
+        out = self.model(imgs, qn, tok, return_maps=want_maps)
+        rel = (out["chunk"][0].float() * self.scale).cpu().numpy()
+        res = {
+            "chunk": obs["q"][None, :] + rel,
+            "aux": (out["aux"][0].float().cpu().numpy() * AUX_SCALE + AUX_CENTER),
+            "mode_prob": torch.softmax(out["mode"][0].float(), -1).cpu().numpy(),
+        }
+        if want_maps:
+            res["maps"] = {k: v[0].float().cpu().numpy() for k, v in out["maps"].items()}
+            res["word_attn"] = out["word_attn"][0].float().cpu().numpy()
+        return res
+
+    def act(self, obs: dict, tokens: np.ndarray, want_maps: bool = False) -> np.ndarray:
+        """Next 12 joint targets (temporal ensemble over chunks predicted in past steps)."""
+        res = self.predict(obs, tokens, want_maps)
+        self.last = res
+        if self.control == "goal" and self.kin is not None:
+            self.t += 1
+            return self._goal_action(obs, res)
+        self.history.append((self.t, res["chunk"]))
+        self.history = [(t0, c) for t0, c in self.history if self.t - t0 < len(c)]
+        acts, ws = [], []
+        for t0, c in self.history:
+            age = self.t - t0
+            acts.append(c[age])
+            ws.append(np.exp(-self.decay * age))
+        ws = np.array(ws)[:, None]
+        self.t += 1
+        return (np.stack(acts) * ws).sum(0) / ws.sum()
+
+    def __call__(self, obs, tokens):
+        """Interface used by rollout.run_episode: returns a (1, 12) array."""
+        return self.act(obs, tokens)[None, :]

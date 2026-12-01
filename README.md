@@ -1,0 +1,237 @@
+# SO-101 Bimanual Language Lab
+
+Two simulated **SO-101** robot arms learn to follow **typed instructions** such as
+
+> *"move the left arm to the red cube and the right arm to the far right corner"*
+> *"hey robot, go just behind the green cylinder"* · *"both arms go home"*
+
+using **three cameras**: one on each wrist and one global camera that sees both arms.
+The learned policy, **TinyVLA**, has about 0.67 M parameters (**1.3 MB** as fp16) and runs
+in real time on a CPU. Everything (data generation, training, evaluation, export, live
+progress, simulation view and an interactive test console) runs locally from one website.
+
+```
+./so101.sh start        # web app on http://127.0.0.1:8101 (inside the resource-limited unit)
+./so101.sh open         # open it in the browser, choose a preset, press "Start training"
+```
+
+Once started, the pipeline runs on its own until the model is trained, evaluated and
+exported (`models/so101_tinyvla.safetensors`). If the app is restarted mid-run, the
+run resumes automatically from its last checkpoint.
+
+---
+
+## 1. Compute budget (enforced, not just requested)
+
+| Resource | Budget | How it is enforced |
+|---|---|---|
+| RAM | 16 GB | systemd `MemoryMax=16G`, `MemorySwapMax=0`. The kernel limits the whole app, including every training process |
+| CPU | 4 cores | systemd `CPUQuota=400%` + `CPUAffinity=0-3` (physical cores 0–3). Simulation workers run at lower priority, so the trainer keeps its share |
+| GPU | 8 GB of the RTX 4070's 12 GB | the PyTorch allocator is capped at 6.4 GB; the rest covers CUDA/EGL contexts. Measured live with NVML for every process of the unit |
+
+`./so101.sh status` prints the limits systemd applies. The *Compute budget* card in the UI
+shows live usage against them.
+
+## 2. The robot setup
+
+* **Two copies of the existing SO-101 model** (TheRobotStudio SO-ARM100 MJCF + meshes,
+  Apache-2.0, copied from this machine into `so101_lab/assets/so101/`). Each arm has 5
+  joints and a gripper. The arms stand side by side, 36 cm apart, at a table with a
+  work mat. Their printed parts are graphite so that "yellow" stays an object colour.
+* **Servo model:** position actuators with gravity compensation; targets are ramped over
+  each 100 ms control step (10 Hz policy).
+* **Cameras (policy inputs):** `global` 128×96 RGB, opposite the robots and seeing both
+  arms and the whole workspace, plus `left/wrist` and `right/wrist` 64×64 RGB on each
+  fixed jaw, looking along the fingers. A fourth `display` camera (640×400) is for the UI only.
+* **Objects:** 3–6 per scene from 6 colours × 3 shapes (cube, ball, cylinder), placed at
+  random positions.
+
+## 3. The language: this project's own words
+
+`so101_lab/lang/grammar.py` defines the vocabulary and templates. There are 132 words,
+including synonyms (block/box/brick, sphere/orb/marble, can/tube/drum/pillar, violet), and
+60 sentence templates covering nine instruction types:
+
+| Type | Example |
+|---|---|
+| Named arm → object | *could you get the left hand over the green cylinder for me* |
+| Nearest arm → object | *use the closest arm to reach the green drum please* |
+| Named arm → relation | *move the right side arm right of the blue pillar* |
+| Nearest arm → relation | *please move just right of the red marble* |
+| Named arm → table spot | *right side arm, come to the top right corner* |
+| Nearest arm → table spot | *move to the right middle thanks* |
+| One arm home | *right, return to the rest position* |
+| Both arms home | *both hands, go home* |
+| Two arms, two goals | *left gripper: up to the yellow marble, robot on the right: back to the ready pose* |
+
+Spatial words are interpreted from the robots' point of view: *in front of* means the
+side nearer the robots, and *behind* or *beyond* means the far side. Arms not mentioned in
+an instruction keep still.
+
+**Held out for testing:** 13 templates are never used for training, and two colour+shape
+combinations (*purple cylinder*, *orange cube*) are never training targets. They appear
+only in the evaluation suites, which measure real generalisation.
+
+People type freely in the test console. Typos are corrected against the vocabulary
+(*"rigt"* → *right*), and unknown words are ignored and reported.
+
+## 4. TinyVLA (`so101_lab/model/policy.py`)
+
+```
+words ──► embedding + 2-layer transformer ──► 2 "arm queries" (cross-attention)
+                                               │  left-arm meaning, right-arm meaning, sentence
+3 cameras ──► shared CNN, FiLM-modulated by ◄──┘
+              the instruction
+          ──► per arm & camera: language-conditioned spatial attention (soft-argmax)
+              = "where is MY target in this image"   (shown live in the UI)
+          ──► shared MLP head per arm (+ 12 joint positions)
+              ├─ 10-step chunk of joint targets (1 s)   ← end-to-end read-out
+              ├─ 3-D target position of the arm         ← goal read-out (+ IK)
+              └─ intent: reach / home / hold
+```
+
+The same network is evaluated with two read-outs:
+* **End-to-end joints:** execute the predicted joint chunks, using temporal ensembling of
+  overlapping chunks.
+* **Goal read-out:** use the predicted intent and 3-D target, then inverse kinematics and
+  the same smooth controller as the teacher.
+
+## 5. How it is trained (`so101_lab/train/pipeline.py`)
+
+1. **Expert demonstrations.** A privileged scripted teacher solves every sampled task
+   with IK. It is a state-feedback law, so its joint path can be computed *without
+   physics* and only ~8 states per scene need rendering. About 40 % of the states are
+   perturbed and relabelled by the teacher (DART-style noise), which teaches recovery.
+   This gives about 7× more distinct scenes per CPU-second than physics rollouts, which
+   removed the over-fitting seen in early experiments.
+2. **Behaviour cloning** on a **GPU-resident streaming replay buffer**: 64K samples, 4 GB
+   of uint8 images on the GPU, so batch sampling costs no CPU. Fresh demos keep arriving
+   during training. The setup uses bf16, `torch.compile`, AdamW with a cosine schedule,
+   and EMA weights. The loss is L1 on action chunks, plus 0.5× target position, plus
+   0.1× intent.
+3. **DAgger.** Workers roll out the learner in physics (both read-outs) and the teacher
+   labels what it should have done. This takes about 40 % of worker time; fresh
+   kinematic demos fill the rest.
+4. **Continuous evaluation.** Every published checkpoint is scored on the same 24 fixed
+   scenes with both read-outs, streamed live to the UI.
+5. **Final evaluation** in physics, on fixed seeds and identical scenes for both read-outs:
+   * *seen*: new random scenes, training phrasings;
+   * *unseen phrasing*: held-out templates;
+   * *unseen colour+shape*: held-out targets.
+
+   Success means every commanded arm ends within **3 cm** of its target and every idle
+   arm moves less than 3 cm. Results include 95% Wilson intervals.
+6. **Export** as fp16 safetensors with a JSON model card. `models/` always keeps the best
+   model so far.
+
+## 6. Results
+
+Every number comes from physics simulation on fixed evaluation seeds that are never used
+for training. Each scene is new and random, with 3–6 objects and a random start pose. The
+"95% CI" columns are Wilson intervals.
+
+**Research run** `runs/20261201-140833_standard` (60K iterations, ~60 min, held-out sets
+truly unseen):
+
+| Test suite | Episodes | Goal read-out | End-to-end joints | 95% CI (end-to-end) |
+|---|---|---|---|---|
+| Seen instruction types, new scenes | 400 | 98.0% | **98.3%** | 96.4–99.1% |
+| Unseen sentence forms (13 held-out templates) | 200 | 95.0% | **95.5%** | 91.7–97.6% |
+| Unseen colour+shape targets (purple cylinder, orange cube) | 120 | 84.2% | **86.7%** | 79.4–91.6% |
+
+The median final distance of commanded arms is about 1 mm. Table contacts happen in
+0.5% of episodes. Results by instruction type (seen suite, end-to-end):
+
+| Type | Success |
+|---|---|
+| Named arm → object | 100% |
+| Nearest arm → object | 100% |
+| Named or nearest arm → table spot | 100% |
+| One or both arms home | 100% |
+| Nearest arm → relation | 100% |
+| Named arm → relation | 97.4% |
+| Two arms, two goals | 95.9% |
+
+What fails:
+* Remaining two-arm errors are mostly the second-named arm picking the wrong object.
+* Unseen-phrasing errors come almost entirely from one held-out form that names the arm
+  *last* (*"hover left of the marble **with the right**"*), where "left" and "right" act
+  both as relation and as arm.
+* Unseen-object errors are mostly colour-only references to an object that was only ever
+  a distractor during training (*"the orange object"*).
+
+**Deployment model** `runs/20261201-150943_finetune` → `models/so101_tinyvla.safetensors`.
+This is the research model fine-tuned for 12K more iterations (16 min) on *all* phrasings
+and objects, so the two extra suites are no longer unseen for it:
+
+| Test suite | Episodes | Goal read-out | End-to-end joints | 95% CI |
+|---|---|---|---|---|
+| Seen instruction types, new scenes | 400 | **98.3%** | **98.3%** | 96.4–99.1% |
+| Extra sentence forms | 200 | 97.5% | 97.5% | 94.3–98.9% |
+| Purple cylinder / orange cube targets | 120 | 98.3% | 98.3% | 94.1–99.5% |
+
+The median final error is 0.4–0.9 mm. Every instruction type is at 100% except named arm
+→ relation (97.4%) and two arms, two goals (95.9%).
+
+Resources while training, measured live by the UI: GPU at most **6.4 of 8 GB**
+(4 GB of it is the replay buffer), RAM at most **6.3 of 16 GB**, CPU at most 4 cores
+(enforced). The model is **668,850 parameters = 1.34 MB** as fp16. CPU inference takes
+about 6 ms per step, so one CPU thread handles the 10 Hz loop.
+
+**How the method evolved** (same network throughout):
+
+| Experiment | Seen | Unseen phrasing | Unseen objects |
+|---|---|---|---|
+| `quick` (7K its), physics-only demos + random-shift augmentation | 26% | 22% | 15% |
+| `quick` (7K its), kinematic demos + DART noise, no shift augmentation | 81% | 86% | 70% |
+| `standard` (60K), DAgger at a high replay ratio (over-fitting) | 94.8% | 95.0% | 91.7% |
+| `standard` (60K), replay-ratio cap + best-checkpoint selection | **98.3%** | **95.5%** | 86.7% |
+
+## 7. Using the web UI
+
+* **Training pipeline:** choose a preset (`smoke` ≈ 2 min plumbing test, `quick` ≈ 10
+  min, `standard` ≈ 1 h, `full` ≈ 2 h), then Start, Stop, or Resume. It shows the stage
+  stepper, ETA and KPI tiles.
+* **Simulation (MuJoCo, live):** the rendered scene, the three policy cameras with each
+  arm's attention (blue = left arm, orange = right arm), the instruction with per-word
+  attention bars, each arm's intent probabilities, and the expected (green) and predicted
+  target markers.
+* **Training progress:** success rate of both read-outs and on-policy success, train and
+  validation loss, action error and target-localisation error. A table view is available.
+* **Test console:** type any instruction or click a suggestion, then choose the read-out
+  or the scripted expert. A referee judges success. You can also make a new random scene
+  or send both arms home.
+* **Open MuJoCo viewer:** opens MuJoCo's own interactive 3-D window on the desktop. It
+  mirrors the test console, so commands run there as well.
+* Also on the page: the compute budget, simulation data stats, the model card, the final
+  evaluation, generated language examples, runs, and the log.
+
+## 8. Files
+
+```
+so101.sh                      launcher (systemd unit with the resource limits)
+so101_lab/assets/so101/       SO-101 MJCF + STL meshes (TheRobotStudio, Apache-2.0)
+so101_lab/sim/scene.py        two-arm scene, cameras, objects, markers (MjSpec)
+so101_lab/sim/kinematics.py   IK (analytic pan + pitch-constrained Newton, binary pitch search)
+so101_lab/sim/env.py          environment: 10 Hz control, rendering, contacts
+so101_lab/sim/expert.py       scripted teacher (state feedback, action chunks)
+so101_lab/lang/grammar.py     vocabulary, phrases, templates, tokenizer (typo correction)
+so101_lab/lang/tasks.py       task sampler with IK feasibility checks
+so101_lab/lang/parser.py      rule-based referee used by the UI only
+so101_lab/rollout.py          physics episodes, kinematic demos, evaluation suites
+so101_lab/model/policy.py     TinyVLA            model/runner.py  inference, read-outs, export
+so101_lab/train/pipeline.py   autonomous pipeline  train/workers.py  sim workers + evaluator
+so101_lab/server/             FastAPI app, test session, static UI (no external JS)
+so101_lab/viewer.py           native MuJoCo viewer bridge
+runs/<run>/                   status, metrics, evals, log, checkpoints, live frames, results
+models/                       exported best model (fp16 safetensors + model card, fp32 .pt)
+```
+
+Command line without the UI:
+`MUJOCO_GL=egl .venv/bin/python -m so101_lab.train.pipeline --run-dir runs/my_run --preset quick`
+
+## 9. Credits
+
+* SO-101 robot model: TheRobotStudio / SO-ARM100 (Apache-2.0), via the positronic repository on this machine.
+* MuJoCo 3.5 (Apache-2.0), PyTorch 2.7, FastAPI.
+* Chart colours follow a validated colour-blind-safe categorical palette, checked for both light and dark mode.

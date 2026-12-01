@@ -1,0 +1,5 @@
+.venv/
+runs/
+models/
+__pycache__/
+.vscode/browse.vc.db*

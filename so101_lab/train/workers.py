@@ -124,7 +124,7 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
             # more samples per episode than reach ones; without this, reaching would be forgotten)
             tot = n_reach + n_manip + n_appr + 1
             reach = n_reach < reach_share * tot
-            approach = not reach and n_appr < approach_share * tot and mode != MODE_DAGGER
+            approach = not reach and n_appr < approach_share * tot
             group = _pick_group(rng, REACH_GROUPS if reach else APPROACH_GROUPS if approach else MANIP_GROUPS)
             try:
                 task, _ = new_episode(env, sampler, rng, group=group)
@@ -134,7 +134,7 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
             t0 = time.time()
             # DAgger: ~20 % of the worker's time rolls out the learner (physics); the rest makes fresh
             # expert demos (keeps scene diversity high, prevents overfitting).
-            if mode == MODE_DAGGER and runner is not None and t_dagger <= 0.25 * t_demo:
+            if mode == MODE_DAGGER and runner is not None and not approach and t_dagger <= 0.25 * t_demo:
                 runner.control = "goal" if rng.random() < 0.5 else "chunk"
                 rec = run_episode(env, task, tokens, policy=runner, beta=ctl.beta.value, rng=rng,
                                   record_every=record_every, cut_invalid=True)

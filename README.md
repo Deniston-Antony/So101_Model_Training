@@ -314,10 +314,10 @@ crowded reaching (8 samples per scene) out of the replay buffer, and reaching su
 1. Collect demonstrations, then train in **rounds** of 15,000 iterations (the first 2 rounds on
    teacher demos, later rounds add DAgger). The learning rate restarts each round with a lower peak.
 2. After each round, its weights are scored on fixed scenes with both read-outs
-   (48 seen + 24 *new looks* episodes each). Score = 0.7 × seen + 0.3 × new looks.
+   (96 seen + 48 *new looks* episodes each). Score = 0.7 × seen + 0.3 × new looks.
 3. A better round is saved to `runs/<run>/best/` and **promoted to `models/`** when it beats the
    deployed model. A model with more skills replaces one with fewer only once its score is ≥ 50 %.
-4. It stops at the **target** score (default 90 %), after 6 rounds without improvement, at the
+4. It stops at the **target** score (default 90 %), after 10 rounds without improvement, at the
    **time limit** (default 12 h of training), or when you press **Finish now**. Then the best round
    gets the full final evaluation and export.
 5. A new `improve` run continues from the best compatible model trained so far.

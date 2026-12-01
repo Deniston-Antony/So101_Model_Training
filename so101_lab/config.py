@@ -37,8 +37,8 @@ PRESETS = {
     # to models/ when it beats the deployed model; stops at the target score, after `patience` rounds
     # without improvement or after `max_hours`; can be paused and continued at any time
     "improve": dict(workers=3, warmup_steps=40000, buffer_gb=4.0, batch=256, eval_every=5000, periodic_eval=12,
-                    continuous=True, round_iters=15000, max_rounds=400, round_eval=dict(seen=48, new_looks=24),
-                    target=0.9, patience=6, max_hours=12.0, lr=1e-3, min_lr=5e-5, lr_round_decay=0.85,
+                    continuous=True, round_iters=15000, max_rounds=400, round_eval=dict(seen=96, new_looks=48),
+                    target=0.9, patience=10, max_hours=12.0, lr=1e-3, min_lr=5e-5, lr_round_decay=0.85,
                     lr_floor=1.5e-4, bc_rounds=2, beta_start=0.5, beta_end=0.15, init_from="auto",
                     final_eval=EVAL4(120)),
     # after real-world self-training: fine-tune on simulated + recorded real-robot episodes

@@ -301,3 +301,9 @@ Command line without the UI:
 * SO-101 robot model: TheRobotStudio / SO-ARM100 (Apache-2.0), via the positronic repository on this machine.
 * MuJoCo 3.5 (Apache-2.0), PyTorch 2.7, FastAPI.
 * Chart colours follow a validated colour-blind-safe categorical palette, checked for both light and dark mode.
+
+### Manipulation run results (2026-12-01, `standard` preset)
+First manipulation model (`runs/20261201-191357_standard`): goal read-out 16% seen / 11% unseen phrasing /
+7% unseen objects / 18% new looks; chunk read-out 27% / 25% / 18% / 30%. Deploy score 0.259, so it was
+**not** promoted; `models/` keeps the reach model (0.987). The teacher solves ~92%, so the gap is model
+capacity / training length, not the skills. Next: `./so101.sh train full`, then `finetune` repeatedly.

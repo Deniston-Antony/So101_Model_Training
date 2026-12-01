@@ -245,8 +245,9 @@ function renderCharts() {
   });
   lineChart($("chart-aux"), {
     series: [
-      { name: "Training", short: "Train", color: "--series-1", points: rows.map((r) => [r.iteration, r.aux_m * 100]) },
-      { name: "Validation", short: "Val", color: "--series-2", points: rows.filter((r) => r.val_aux_m != null).map((r) => [r.iteration, r.val_aux_m * 100]) },
+      { name: "Training (all targets)", short: "Train", color: "--series-1", points: rows.map((r) => [r.iteration, r.aux_m * 100]) },
+      { name: "Validation (all targets)", short: "Val", color: "--series-2", points: rows.filter((r) => r.val_aux_m != null).map((r) => [r.iteration, r.val_aux_m * 100]) },
+      ...(rows.some((r) => r.obj_m != null) ? [{ name: "Object to manipulate (training)", short: "Object", color: "--series-3", points: rows.filter((r) => r.obj_m != null).map((r) => [r.iteration, r.obj_m * 100]) }] : []),
     ],
     yMin: 0, yFmt: (v, p) => v.toFixed(p ? 2 : 1), x0: 0, x1: total || undefined, height: 150,
   });
@@ -748,7 +749,7 @@ function init() {
     try { await api("/api/train/start", body); S.sourcePinned = false; setSource("train", false); } catch (e) { alert(e.message); }
   });
   $("pause-btn").addEventListener("click", async () => {
-    if (!confirm("Save and pause training?\n\nThe current model is saved (you can try it in the test console), together with the optimiser state and all training data, so Continue resumes from exactly this point. Saving takes up to a minute.")) return;
+    if (!confirm("Save and pause training?\n\nThe current model is saved (you can try it in the test console), together with the optimiser state and all training data, so Continue resumes from exactly this point. Saving takes about half a minute.")) return;
     try { await api("/api/train/pause", {}); $("status-msg").textContent = "saving and pausing…"; } catch (e) { alert(e.message); }
   });
   $("continue-btn").addEventListener("click", async () => {

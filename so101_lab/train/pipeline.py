@@ -250,13 +250,14 @@ class GPUReplay:
         tmp.mkdir(parents=True)
         total = 0
         for k, buf in self.data.items():
-            arr = np.lib.format.open_memmap(tmp / f"{k}.npy", mode="w+", dtype=np.dtype(str(buf.dtype).split(".")[-1]),
-                                            shape=(self.size, *buf.shape[1:]))
-            for i in range(0, self.size, chunk):
-                arr[i:i + chunk] = buf[i:min(self.size, i + chunk)].cpu().numpy()
-            arr.flush()
-            total += arr.nbytes
-            del arr
+            dtype = np.dtype(str(buf.dtype).split(".")[-1])
+            with open(tmp / f"{k}.npy", "wb") as f:  # plain sequential writes (much faster than a memmap)
+                np.lib.format.write_array_header_2_0(f, dict(descr=np.lib.format.dtype_to_descr(dtype),
+                                                             fortran_order=False, shape=(self.size, *buf.shape[1:])))
+                for i in range(0, self.size, chunk):
+                    a = buf[i:min(self.size, i + chunk)].cpu().numpy()
+                    f.write(a.tobytes())
+                    total += a.nbytes
         (tmp / "meta.json").write_text(json.dumps(dict(size=self.size, ptr=self.ptr, added=self.added, cap=self.cap,
                                                        n_aux=N_AUX)))
         shutil.rmtree(path, ignore_errors=True)
@@ -276,7 +277,7 @@ class GPUReplay:
                 return 0
             for i in range(0, n, chunk):
                 j = min(n, i + chunk)
-                buf[i:j] = self.torch.from_numpy(np.ascontiguousarray(arr[i:j])).to(self.device, buf.dtype)
+                buf[i:j] = self.torch.from_numpy(np.array(arr[i:j])).to(self.device, buf.dtype)
         self.size = n
         self.ptr = int(meta["ptr"]) % self.cap if n == self.cap else n % self.cap
         self.added = int(meta.get("added", n))
@@ -888,12 +889,29 @@ class Pipeline:
         pred = out["chunk"].float()
         tgt = batch["chunk"] / self.chunk_scale
         l_act = (pred - tgt).abs().mean()
-        l_aux = torch.nn.functional.smooth_l1_loss(out["aux"].float(), (batch["aux"] - self.aux_c) / self.aux_s)
-        l_mode = torch.nn.functional.cross_entropy(out["mode"].float().reshape(-1, N_MODES), batch["modes"].reshape(-1))
+        # aux loss weighted towards the points that matter: the object / destination of an arm that is
+        # manipulating, and the target of a reaching arm (an idle arm's points are trivial)
+        modes = batch["modes"].long()                                   # (B, 2)
+        manip = (modes >= 3).float().unsqueeze(-1)                      # pick / place / push
+        reach = (modes == 0).float().unsqueeze(-1)
+        w = torch.ones_like(batch["aux"])
+        w[..., 0:3] += 2.0 * manip[..., 0:1] + 1.0 * reach[..., 0:1]
+        w[..., 3:6] += 1.0 * manip[..., 0:1]
+        l_el = torch.nn.functional.smooth_l1_loss(out["aux"].float(), (batch["aux"] - self.aux_c) / self.aux_s,
+                                                  reduction="none")
+        l_aux = (l_el * w).sum() / w.sum()
+        l_mode = torch.nn.functional.cross_entropy(out["mode"].float().reshape(-1, N_MODES), modes.reshape(-1))
         first = ((pred[:, 0] - tgt[:, 0]) * self.chunk_scale[0]).abs().mean()  # rad, first action
-        aux_err = ((out["aux"].float() * self.aux_s + self.aux_c) - batch["aux"])[..., :3].norm(dim=-1).mean()  # metres
+        pa = out["aux"].float() * self.aux_s + self.aux_c
+        err1 = (pa[..., :3] - batch["aux"][..., :3]).norm(dim=-1)        # (B, 2) metres
+        err2 = (pa[..., 3:6] - batch["aux"][..., 3:6]).norm(dim=-1)
+        aux_err = err1.mean()
+        m = manip[..., 0]
+        obj_err = (err1 * m).sum() / m.sum().clamp(min=1)                # object point, manipulating arms
+        dest_err = (err2 * m).sum() / m.sum().clamp(min=1)               # destination, manipulating arms
         loss = l_act + cfg["aux_weight"] * l_aux + cfg["mode_weight"] * l_mode
-        return loss, dict(l_act=l_act, l_aux=l_aux, l_mode=l_mode, first_rad=first, aux_m=aux_err)
+        return loss, dict(l_act=l_act, l_aux=l_aux, l_mode=l_mode, first_rad=first, aux_m=aux_err, obj_m=obj_err,
+                          dest_m=dest_err)
 
     def train_steps(self, n_iters: int, lr_fn, stage: str, progress_fn=None):
         """Run n_iters training iterations (stops early on finish). Raises Interrupt on pause."""
@@ -971,6 +989,7 @@ class Pipeline:
                     rec["val_loss"] = float(sum(float(v[0]) for v in vl) / 3)
                     rec["val_first_rad"] = float(sum(float(v[1]["first_rad"]) for v in vl) / 3)
                     rec["val_aux_m"] = float(sum(float(v[1]["aux_m"]) for v in vl) / 3)
+                    rec["val_obj_m"] = float(sum(float(v[1]["obj_m"]) for v in vl) / 3)
                     self.latest_val = rec["val_loss"]
                 st.metric(rec)
                 st.status["latest"] = rec
@@ -983,7 +1002,8 @@ class Pipeline:
                 self.wait_s = 0.0
                 if self.it % 1000 == 0:
                     st.log(f"it {self.it:,} loss {rec['loss']:.4f} act-err {rec['first_rad'] * 1000:.1f} mrad "
-                           f"target-err {rec['aux_m'] * 100:.1f} cm  {ips:.1f} it/s  buffer {self.replay.size:,}")
+                           f"target-err {rec['aux_m'] * 100:.1f} cm (object {rec.get('obj_m', 0) * 100:.1f} cm, "
+                           f"destination {rec.get('dest_m', 0) * 100:.1f} cm)  {ips:.1f} it/s  buffer {self.replay.size:,}")
                     self.check_workers()
             if time.time() - self.t_last_ckpt > cfg["checkpoint_every_s"]:
                 self.save_checkpoint()

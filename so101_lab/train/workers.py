@@ -5,6 +5,7 @@ with one thread, so the four allotted CPU cores are shared without oversubscript
 """
 from __future__ import annotations
 
+import json
 import os
 import queue
 import time
@@ -211,7 +212,7 @@ def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir:
         from ..rollout import eval_episode, judge, run_episode
         from ..sim.env import BimanualEnv
         from ..sim.scene import ARMS
-        from ..viz import camera_strip, write_live
+        from ..viz import atomic_write, camera_strip, write_live
 
         env = BimanualEnv(render_policy=True, render_display=True, seed=seed)
         tok = Tokenizer()
@@ -247,6 +248,14 @@ def evaluator(seed: int, out_q, job_q, ctl: Control, policy_path: str, live_dir:
                                 word_attn=last["word_attn"].round(3).tolist() if "word_attn" in last else None,
                                 words=tok.normalize(task_.text)[0], history=history[-12:], time=now)
                     write_live(live_dir, env_.render_display(), strip, meta)
+                    # full simulation state for the native MuJoCo viewer (mirrors this episode in 3-D)
+                    atomic_write(live_dir / "sim.json", json.dumps(dict(
+                        time=now, text=task_.text, group=task_.group, suite=suite, episode=idx + 1,
+                        iteration=extra.get("iteration"), step=t + 1,
+                        objects=[[o.name, o.color, o.shape] for o in env_.layout.objects],
+                        slots=[env_.slot_of.get(o.name) for o in env_.layout.objects],
+                        qpos=env_.data.qpos.tolist(), mocap_pos=env_.data.mocap_pos.tolist(),
+                        history=history[-6:])))
                 if period > 0:
                     time.sleep(max(0.0, period - (time.time() - now)))
             return cb

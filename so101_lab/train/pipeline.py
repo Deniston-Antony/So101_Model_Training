@@ -362,7 +362,8 @@ class Pipeline:
                              args=(i, seed, self.out_q, self.job_q, self.ctl, str(self.policy_path),
                                    bool(self.cfg.get("all_data", False)), float(self.cfg.get("randomize", 0.8)),
                                    float(self.cfg.get("reach_share", 0.3)), int(self.cfg.get("record_every", 2)),
-                                   float(self.cfg.get("approach_share", 0.25))),
+                                   float(self.cfg.get("approach_share", 0.25)),
+                                   self.cfg.get("friction_range")),
                              daemon=True)
         p.start()
         self.procs[i] = p

@@ -96,7 +96,7 @@ def run_eval_job(env, runner, job, rng, tok, policy_wrapper=None, on_step=None) 
 
 def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: str, all_data: bool = False,
                 randomize: float = 0.8, reach_share: float = 0.3, record_every: int = 2,
-                approach_share: float = 0.25):
+                approach_share: float = 0.25, friction_range=None):
     try:
         _init_process(1, nice=5)
         from ..lang.grammar import Tokenizer
@@ -131,12 +131,16 @@ def data_worker(wid: int, seed: int, out_q, job_q, ctl: Control, policy_path: st
                     job_q.put(job)
                     time.sleep(0.5)
                     continue
+                env.set_friction_scale(1.0)   # evaluation always at nominal friction
                 out_q.put(("eval_result", wid, run_eval_job(env, runner, job, rng, tok)))
                 continue
             if rng.random() < randomize:
                 env.randomize_appearance(rng)
             else:
                 env.restore_appearance()
+            # random grip/sliding friction per episode (sim-to-real: real pads and objects vary)
+            if friction_range:
+                env.set_friction_scale(rng.uniform(*friction_range))
             # the share of reach samples is kept near `reach_share` (manipulation episodes give ~10x
             # more samples per episode than reach ones; without this, reaching would be forgotten)
             tot = n_reach + n_manip + n_appr + 1

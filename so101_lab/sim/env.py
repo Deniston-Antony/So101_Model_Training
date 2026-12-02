@@ -157,6 +157,8 @@ class BimanualEnv:
         self.rng = np.random.default_rng(seed)
         self.model = scene.build_model(randomize_visuals, self.rng)
         self.data = mujoco.MjData(self.model)
+        self._friction0 = self.model.geom_friction[:, 0].copy()
+        self.friction_scale = 1.0
         self.h = scene.Handles(self.model)
         self.kin = ArmKinematics(self.model, self.h)
         self.n_sub = int(round(1.0 / CONTROL_HZ / self.model.opt.timestep))
@@ -352,6 +354,11 @@ class BimanualEnv:
             gain, sat = jit[k] if jit is not None else (1.0, 1.0)
             grey = base.mean()
             self.model.mat_rgba[self.h.slot_mat[k], :3] = np.clip((grey + (base - grey) * sat) * gain, 0, 1)
+
+    def set_friction_scale(self, scale: float = 1.0) -> None:
+        """Scale the sliding friction of every surface (pads, objects, table); 1.0 = nominal."""
+        self.friction_scale = float(scale)
+        self.model.geom_friction[:, 0] = self._friction0 * self.friction_scale
 
     def restore_appearance(self) -> None:
         a = self._appearance0

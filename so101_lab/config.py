@@ -66,6 +66,7 @@ COMMON = dict(
     reach_share=0.3,                       # share of training samples from reaching tasks (the rest: manipulation)
     record_every=3,                        # physics episodes: keep every 3rd step (more scenes per GB of replay)
     approach_share=0.25,                   # share of approach-phase samples made without physics (many scenes)
+    friction_range=[0.25, 1.0],            # per-episode friction scale (1.0 = pads 1.5, objects 1.2)
     continuous=False,                      # "improve" preset: rounds until better (see train/pipeline.py)
     bc_iters=0, dagger_iters=0,
 )

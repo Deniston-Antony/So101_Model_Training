@@ -25,6 +25,64 @@ training in rounds until the model reaches a target success rate (§7c). **Save 
 everything (model, optimiser, training data) and **Continue** resumes from exactly that point. If
 the app is restarted mid-run, the run resumes automatically from its last checkpoint.
 
+## Purpose
+
+This project is a self-contained lab for learning how a **vision-language-action (VLA) policy** is
+built and trained for the low-cost **SO-101** robot arm, before any hardware is bought:
+
+* understand how the SO-101 simulation model (MuJoCo) behaves: joints, cameras, contacts, grasping;
+* train a small robot policy from scratch in simulation that maps **camera images + a typed sentence
+  → joint commands**, on an ordinary desktop GPU within a fixed compute budget;
+* measure honestly how well it generalises, on sentences, objects and looks it never trained on;
+* prepare the path to a **physical SO-101**: the same model, controller and safety layer are meant to
+  drive real Feetech servos and USB cameras, and to keep training on the real table by itself.
+
+## Capabilities
+
+| Area | What it does |
+|---|---|
+| **Simulation** | Two SO-101 arms (5 joints + gripper each) at a table in MuJoCo 3.5. Three policy cameras: one global camera and one on each wrist. 3-6 objects per scene: cubes, balls, cylinders and everyday objects (apple, lemon, banana, marker, bottle, cup, sponge, toy brick) at real sizes and masses |
+| **Language** | Its own vocabulary (183 tokens) with synonyms and many sentence templates per instruction type. Typo correction for typed commands (*"rigt"* → *right*). One or both arms per sentence, named arm or "nearest arm" |
+| **Skills** | Reach, hover, relative positions (*left of*, *behind*), table spots, go home, **pick up, place, stack, push, hand over** between arms, and two-arm tasks |
+| **Model** | **TinyVLA**: 1.68 M parameters, 3.4 MB as fp16. Text transformer, instruction-conditioned CNN over the three cameras, per-arm attention ("where is my target"), action chunks of 10 steps at 10 Hz. Real time on a CPU (~6 ms per step) |
+| **Training pipeline** | Fully unattended. Scripted IK teacher → expert demonstrations with recovery noise (DART), behaviour cloning on a GPU-resident replay buffer, **DAgger** self-correction, continuous evaluation, final evaluation and export. Domain randomisation of lighting, colours, cameras and friction |
+| **Train until better** | `improve` preset: trains in rounds, keeps the best round and promotes it to `models/` when it beats the deployed model. Stops at a target score or time limit |
+| **Pause / resume** | *Save & pause* stores model, optimiser and the whole replay buffer; *Continue* resumes at the same iteration. Restarts and shutdowns resume automatically |
+| **Evaluation** | Physics episodes on fixed seeds with 95 % confidence intervals. Suites: seen instructions, **unseen sentence forms**, **unseen colour+object pairs**, **unseen visual looks** |
+| **Web UI** (local, no external JS) | Start / pause / finish training, live stage progress, loss and success charts, live simulation view with the three cameras and the model's attention, per-word attention, model card, run history, logs, compute-budget monitor |
+| **Test console** | Type any instruction and watch the arms execute it. Choose the model's goal read-out, its end-to-end joints, or the scripted expert; a referee judges success. Optional native MuJoCo 3-D viewer |
+| **Compute budget** | Whole app in one systemd unit: 16 GB RAM, 4 CPU cores, 8 GB of GPU memory (enforced and monitored live) |
+| **Physical robot (prepared)** | `so101_lab/real/`: Feetech servo bus + USB cameras behind the simulator's interface, safety filter (joint margins, speed limit, table floor, temperature watchdog, STOP), colour-based perception with click-to-calibrate camera, and unattended **real-world self-training**. Runs today against simulated hardware |
+
+**Current deployed model** (`runs/20261202-151456_improve`, 10 rounds = 150K iterations, ~2.9 h of
+training, all skills and everyday objects). Final physics evaluation, end-to-end joints read-out:
+
+| Test suite | Episodes | Success | 95 % CI |
+|---|---|---|---|
+| Seen instruction types, new scenes | 120 | **88.3 %** | 81–93 % |
+| Unseen sentence forms | 60 | 75.0 % | 63–84 % |
+| Unseen colour+object pairs | 45 | 88.9 % | 77–95 % |
+| Unseen visual looks | 45 | 91.1 % | 79–96 % |
+
+Reaching-only tasks are solved at ~98 % (§6). Details by skill are in §6 and at the end of this file.
+
+## Installation
+
+Tested on Ubuntu 24.04 with Python 3.13, an NVIDIA RTX 4070 (CUDA 12.8) and a 6-core CPU. The
+launcher needs systemd user units; rendering is headless through EGL.
+
+```bash
+git clone https://github.com/Deniston-Antony/So101_Model_Training.git
+cd So101_Model_Training
+uv venv --python 3.13 .venv            # or: python3.13 -m venv .venv
+uv pip install --python .venv/bin/python -r requirements.txt \
+    --extra-index-url https://download.pytorch.org/whl/cu128
+./so101.sh start && ./so101.sh open
+```
+
+`runs/` and `models/` are not in the repository; they are created by the first training run. For the
+physical robot also install `feetech-servo-sdk opencv-python-headless` (§7b).
+
 ---
 
 ## 1. Compute budget (enforced, not just requested)
@@ -394,7 +452,24 @@ faster data, balanced mix). Round scores (0.7 × seen + 0.3 × new looks, both r
 | 4 | 60k | 52.7 % | 52 % | 54 % | within evaluation noise of round 3 (48 + 24 episodes then; now 96 + 48) |
 | 5 | 75k | 64.1 % | 66 % | 60 % | destination kept by the read-out: hand-over 50 %, push 71 %, pick 80 %, two-arm 71-75 % |
 
-The run keeps going (target 90 %, 12 h limit). The weakest family after round 5 is place: objects
+That run was followed by `runs/20261202-151456_improve`, described below. The weakest family after round 5 was place: objects
 end 2-4 cm from the spot, just around the 3 cm success radius. Diagnosis: the network knows *what* to do (intent ~99 % right, object size within 1.5 mm) but
 places objects ~2 cm off on fresh scenes (the goal read-out tolerates ~1 cm). Fresh-scene error falls
 round by round (validation object error 3.2 cm → 2.0 cm in rounds 2-3 after the approach samples were added).
+
+**Second train-until-better run** (`runs/20261202-151456_improve`, 2026-12-02, started from the best
+earlier model). Round scores (0.7 × seen + 0.3 × new looks, best read-out):
+
+| Round | Iterations | Score | Seen | New looks |
+|---|---|---|---|---|
+| 1 | 15k | 84.3 % | 86 % | 79 % |
+| 2 | 30k | 87.0 % | 89 % | 83 % |
+| 5 | 75k | 86.9 % | 88 % | 85 % |
+| 7 | 105k | 88.4 % | 91 % | 83 % |
+| 8 | 120k | 89.8 % | 92 % | 85 % |
+| 10 | 150k | **90.2 %** | 90 % | 92 % |
+
+Round 10 reached the 90 % target and became the deployed model (final results in the table at the
+top). By skill (final evaluation, best read-out): reaching, table spots, relations, home and
+two-arm reaching 100 %, two-arm pick 100 %, pick 94 %, place 91 % (goal read-out), push 89 % (end-to-end).
+Hand-over (50 %) and stack had only 1-2 final-evaluation episodes each, so their numbers are not yet reliable.

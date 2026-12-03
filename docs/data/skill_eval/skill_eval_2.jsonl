@@ -1,0 +1,124 @@
+{"index": 20005, "group": "push", "control": "chunk", "success": true, "text": "Arm on the right, push the green brick left straight away"}
+{"index": 20005, "group": "push", "control": "goal", "success": true, "text": "Arm on the right, push the green brick left straight away"}
+{"index": 20008, "group": "place", "control": "chunk", "success": true, "text": "Please bring the blue brick over to the far left corner thanks"}
+{"index": 20008, "group": "place", "control": "goal", "success": true, "text": "Please bring the blue brick over to the far left corner thanks"}
+{"index": 20011, "group": "place", "control": "chunk", "success": true, "text": "Robot on the left, bring the green can to the left edge of the table"}
+{"index": 20011, "group": "place", "control": "goal", "success": true, "text": "Robot on the left, bring the green can to the left edge of the table"}
+{"index": 20014, "group": "dual", "control": "chunk", "success": true, "text": "please can you move the robot on the left just left of the purple lego brick, then the right robot home for me"}
+{"index": 20014, "group": "dual", "control": "goal", "success": true, "text": "please can you move the robot on the left just left of the purple lego brick, then the right robot home for me"}
+{"index": 20020, "group": "dual", "control": "chunk", "success": true, "text": "send the left towards the yellow apple while the right gripper goes toward the lemon for me"}
+{"index": 20020, "group": "dual", "control": "goal", "success": true, "text": "send the left towards the yellow apple while the right gripper goes toward the lemon for me"}
+{"index": 20023, "group": "dual_pick", "control": "chunk", "success": true, "text": "left arm: orange bottle, right: red sponge, pick them up"}
+{"index": 20023, "group": "dual_pick", "control": "goal", "success": true, "text": "left arm: orange bottle, right: red sponge, pick them up"}
+{"index": 20026, "group": "dual_pick", "control": "chunk", "success": true, "text": "Arm on the left take the green cup, right hand take the purple pen"}
+{"index": 20026, "group": "dual_pick", "control": "goal", "success": false, "text": "Arm on the left take the green cup, right hand take the purple pen"}
+{"index": 20029, "group": "pick", "control": "chunk", "success": false, "text": "robot on the left grasp violet orb."}
+{"index": 20029, "group": "pick", "control": "goal", "success": false, "text": "robot on the left grasp violet orb."}
+{"index": 20032, "group": "dual", "control": "chunk", "success": true, "text": "left hand: to the blue object, right robot: right of the red brick"}
+{"index": 20032, "group": "dual", "control": "goal", "success": true, "text": "left hand: to the blue object, right robot: right of the red brick"}
+{"index": 20035, "group": "pick", "control": "chunk", "success": true, "text": "i need you to use the right arm to pick up the purple box carefully."}
+{"index": 20035, "group": "pick", "control": "goal", "success": true, "text": "i need you to use the right arm to pick up the purple box carefully."}
+{"index": 20041, "group": "obj_arm", "control": "chunk", "success": true, "text": "left manipulator, go to the yellow apple now"}
+{"index": 20041, "group": "obj_arm", "control": "goal", "success": true, "text": "left manipulator, go to the yellow apple now"}
+{"index": 20044, "group": "place", "control": "chunk", "success": false, "text": "Arm on the right, set the blue sponge in the table center for me"}
+{"index": 20044, "group": "place", "control": "goal", "success": false, "text": "Arm on the right, set the blue sponge in the table center for me"}
+{"index": 20047, "group": "place", "control": "chunk", "success": true, "text": "Violet marker on the far center"}
+{"index": 20047, "group": "place", "control": "goal", "success": false, "text": "Violet marker on the far center"}
+{"index": 20053, "group": "obj_arm", "control": "chunk", "success": true, "text": "reach the yellow sponge with the left side arm carefully"}
+{"index": 20053, "group": "obj_arm", "control": "goal", "success": true, "text": "reach the yellow sponge with the left side arm carefully"}
+{"index": 20056, "group": "place", "control": "chunk", "success": true, "text": "red apple in the left edge of the table"}
+{"index": 20056, "group": "place", "control": "goal", "success": true, "text": "red apple in the left edge of the table"}
+{"index": 20059, "group": "dual", "control": "chunk", "success": true, "text": "could you move the left manipulator to the near left corner, then the right robot back to the ready pose carefully"}
+{"index": 20059, "group": "dual", "control": "goal", "success": true, "text": "could you move the left manipulator to the near left corner, then the right robot back to the ready pose carefully"}
+{"index": 20062, "group": "dual_pick", "control": "chunk", "success": true, "text": "i need you to grasp the orange paper cup with the right and the green lemon with the arm on the left"}
+{"index": 20062, "group": "dual_pick", "control": "goal", "success": true, "text": "i need you to grasp the orange paper cup with the right and the green lemon with the arm on the left"}
+{"index": 20065, "group": "place", "control": "chunk", "success": false, "text": "orange sponge over to the top left corner"}
+{"index": 20065, "group": "place", "control": "goal", "success": false, "text": "orange sponge over to the top left corner"}
+{"index": 20068, "group": "place", "control": "chunk", "success": true, "text": "okay seize the red felt pen then place it in the far right for me"}
+{"index": 20068, "group": "place", "control": "goal", "success": true, "text": "okay seize the red felt pen then place it in the far right for me"}
+{"index": 20077, "group": "pick", "control": "chunk", "success": true, "text": "Left gripper, take the red pen"}
+{"index": 20077, "group": "pick", "control": "goal", "success": true, "text": "Left gripper, take the red pen"}
+{"index": 20083, "group": "pick", "control": "chunk", "success": true, "text": "hey robot, seize the yellow apple with the left manipulator."}
+{"index": 20083, "group": "pick", "control": "goal", "success": true, "text": "hey robot, seize the yellow apple with the left manipulator."}
+{"index": 20092, "group": "dual_pick", "control": "chunk", "success": true, "text": "please can you pick up the yellow marker using the left side arm while the right side arm picks up the green box."}
+{"index": 20092, "group": "dual_pick", "control": "goal", "success": false, "text": "please can you pick up the yellow marker using the left side arm while the right side arm picks up the green box."}
+{"index": 20095, "group": "push", "control": "chunk", "success": true, "text": "can you shove the orange can left thanks"}
+{"index": 20095, "group": "push", "control": "goal", "success": true, "text": "can you shove the orange can left thanks"}
+{"index": 20107, "group": "rel", "control": "chunk", "success": true, "text": "Hey robot, place the left just in front of the purple bottle for me"}
+{"index": 20107, "group": "rel", "control": "goal", "success": false, "text": "Hey robot, place the left just in front of the purple bottle for me"}
+{"index": 20110, "group": "rel", "control": "chunk", "success": true, "text": "Go ahead and place the right gripper in front of the green drum"}
+{"index": 20110, "group": "rel", "control": "goal", "success": true, "text": "Go ahead and place the right gripper in front of the green drum"}
+{"index": 20116, "group": "rel", "control": "chunk", "success": true, "text": "right, come on the right side of the red pillar"}
+{"index": 20116, "group": "rel", "control": "goal", "success": true, "text": "right, come on the right side of the red pillar"}
+{"index": 20125, "group": "push", "control": "chunk", "success": true, "text": "left side arm, push the blue lego towards the right straight away"}
+{"index": 20125, "group": "push", "control": "goal", "success": false, "text": "left side arm, push the blue lego towards the right straight away"}
+{"index": 20128, "group": "pick", "control": "chunk", "success": true, "text": "pick the red cylinder up with the arm on the right thanks"}
+{"index": 20128, "group": "pick", "control": "goal", "success": true, "text": "pick the red cylinder up with the arm on the right thanks"}
+{"index": 20131, "group": "push", "control": "chunk", "success": true, "text": "push the orange sponge left now"}
+{"index": 20131, "group": "push", "control": "goal", "success": true, "text": "push the orange sponge left now"}
+{"index": 20134, "group": "pick", "control": "chunk", "success": true, "text": "arm on the left pick up orange orb"}
+{"index": 20134, "group": "pick", "control": "goal", "success": true, "text": "arm on the left pick up orange orb"}
+{"index": 20140, "group": "dual_pick", "control": "chunk", "success": true, "text": "left manipulator: red apple, right gripper: green lemon, pick them up"}
+{"index": 20140, "group": "dual_pick", "control": "goal", "success": true, "text": "left manipulator: red apple, right gripper: green lemon, pick them up"}
+{"index": 20143, "group": "home_arm", "control": "chunk", "success": true, "text": "robot, send the right manipulator home please"}
+{"index": 20143, "group": "home_arm", "control": "goal", "success": true, "text": "robot, send the right manipulator home please"}
+{"index": 20155, "group": "obj_arm", "control": "chunk", "success": true, "text": "right, reach above the yellow banana thanks"}
+{"index": 20155, "group": "obj_arm", "control": "goal", "success": true, "text": "right, reach above the yellow banana thanks"}
+{"index": 20164, "group": "pick", "control": "chunk", "success": false, "text": "hey robot, take the blue block with the left hand thanks"}
+{"index": 20164, "group": "pick", "control": "goal", "success": false, "text": "hey robot, take the blue block with the left hand thanks"}
+{"index": 20167, "group": "dual_pick", "control": "chunk", "success": true, "text": "Take the blue one with the left manipulator and the red sphere with the robot on the right for me"}
+{"index": 20167, "group": "dual_pick", "control": "goal", "success": true, "text": "Take the blue one with the left manipulator and the red sphere with the robot on the right for me"}
+{"index": 20170, "group": "obj_arm", "control": "chunk", "success": true, "text": "please move the right robot onto the yellow felt pen."}
+{"index": 20170, "group": "obj_arm", "control": "goal", "success": true, "text": "please move the right robot onto the yellow felt pen."}
+{"index": 20179, "group": "dual_pick", "control": "chunk", "success": true, "text": "please can you grasp the green cup with the left side arm and the blue water bottle with the arm on the right now"}
+{"index": 20179, "group": "dual_pick", "control": "goal", "success": true, "text": "please can you grasp the green cup with the left side arm and the blue water bottle with the arm on the right now"}
+{"index": 20182, "group": "give", "control": "chunk", "success": true, "text": "would you move the orange toy brick from the left manipulator to the right"}
+{"index": 20182, "group": "give", "control": "goal", "success": false, "text": "would you move the orange toy brick from the left manipulator to the right"}
+{"index": 20206, "group": "stack", "control": "chunk", "success": true, "text": "please can you pile the blue drum on the green one"}
+{"index": 20206, "group": "stack", "control": "goal", "success": false, "text": "please can you pile the blue drum on the green one"}
+{"index": 20212, "group": "push", "control": "chunk", "success": true, "text": "hey robot, slide the green lego brick towards you thanks"}
+{"index": 20212, "group": "push", "control": "goal", "success": true, "text": "hey robot, slide the green lego brick towards you thanks"}
+{"index": 20245, "group": "push", "control": "chunk", "success": true, "text": "blue cylinder leftwards!"}
+{"index": 20245, "group": "push", "control": "goal", "success": true, "text": "blue cylinder leftwards!"}
+{"index": 20254, "group": "push", "control": "chunk", "success": true, "text": "robot, use the robot on the left to sweep the green cylinder nearer"}
+{"index": 20254, "group": "push", "control": "goal", "success": true, "text": "robot, use the robot on the left to sweep the green cylinder nearer"}
+{"index": 20257, "group": "stack", "control": "chunk", "success": false, "text": "right manipulator, stack the lego brick on the red block."}
+{"index": 20257, "group": "stack", "control": "goal", "success": false, "text": "right manipulator, stack the lego brick on the red block."}
+{"index": 20275, "group": "give", "control": "chunk", "success": true, "text": "Could you pass the paper cup to the right robot"}
+{"index": 20275, "group": "give", "control": "goal", "success": false, "text": "Could you pass the paper cup to the right robot"}
+{"index": 20281, "group": "home_arm", "control": "chunk", "success": true, "text": "okay send the left gripper home"}
+{"index": 20281, "group": "home_arm", "control": "goal", "success": true, "text": "okay send the left gripper home"}
+{"index": 20290, "group": "loc", "control": "chunk", "success": true, "text": "now bring the robot on the right to the middle right for me"}
+{"index": 20290, "group": "loc", "control": "goal", "success": true, "text": "now bring the robot on the right to the middle right for me"}
+{"index": 20314, "group": "stack", "control": "chunk", "success": false, "text": "left manipulator, stack the orange lego on the red cube carefully"}
+{"index": 20314, "group": "stack", "control": "goal", "success": false, "text": "left manipulator, stack the orange lego on the red cube carefully"}
+{"index": 20344, "group": "give", "control": "chunk", "success": false, "text": "Please can you hand the green marble to the left gripper."}
+{"index": 20344, "group": "give", "control": "goal", "success": false, "text": "Please can you hand the green marble to the left gripper."}
+{"index": 20347, "group": "loc", "control": "chunk", "success": true, "text": "left gripper to left middle"}
+{"index": 20347, "group": "loc", "control": "goal", "success": true, "text": "left gripper to left middle"}
+{"index": 20383, "group": "stack", "control": "chunk", "success": true, "text": "can you pile the blue cube on the yellow sponge"}
+{"index": 20383, "group": "stack", "control": "goal", "success": true, "text": "can you pile the blue cube on the yellow sponge"}
+{"index": 20398, "group": "give", "control": "chunk", "success": true, "text": "right robot, transfer the red cylinder to the left robot"}
+{"index": 20398, "group": "give", "control": "goal", "success": true, "text": "right robot, transfer the red cylinder to the left robot"}
+{"index": 20407, "group": "rel", "control": "chunk", "success": true, "text": "please can you place the left side arm left of the yellow banana for me"}
+{"index": 20407, "group": "rel", "control": "goal", "success": true, "text": "please can you place the left side arm left of the yellow banana for me"}
+{"index": 20410, "group": "stack", "control": "chunk", "success": true, "text": "right manipulator, stack the red brick on the yellow sponge for me"}
+{"index": 20410, "group": "stack", "control": "goal", "success": true, "text": "right manipulator, stack the red brick on the yellow sponge for me"}
+{"index": 20476, "group": "loc", "control": "chunk", "success": true, "text": "please send the left over to the front of the table carefully"}
+{"index": 20476, "group": "loc", "control": "goal", "success": true, "text": "please send the left over to the front of the table carefully"}
+{"index": 20479, "group": "home_arm", "control": "chunk", "success": true, "text": "okay return the right arm to its rest position"}
+{"index": 20479, "group": "home_arm", "control": "goal", "success": true, "text": "okay return the right arm to its rest position"}
+{"index": 20485, "group": "home_arm", "control": "chunk", "success": true, "text": "return the robot on the right to its rest position thanks"}
+{"index": 20485, "group": "home_arm", "control": "goal", "success": true, "text": "return the robot on the right to its rest position thanks"}
+{"index": 20515, "group": "loc", "control": "chunk", "success": true, "text": "right robot to center"}
+{"index": 20515, "group": "loc", "control": "goal", "success": true, "text": "right robot to center"}
+{"index": 20527, "group": "stack", "control": "chunk", "success": false, "text": "i need you to stack the blue cylinder on the red sponge"}
+{"index": 20527, "group": "stack", "control": "goal", "success": true, "text": "i need you to stack the blue cylinder on the red sponge"}
+{"index": 20602, "group": "give", "control": "chunk", "success": false, "text": "left, pass the pen to the arm on the right for me"}
+{"index": 20602, "group": "give", "control": "goal", "success": true, "text": "left, pass the pen to the arm on the right for me"}
+{"index": 20707, "group": "stack", "control": "chunk", "success": false, "text": "Hey robot, pile the red can on the sponge"}
+{"index": 20707, "group": "stack", "control": "goal", "success": false, "text": "Hey robot, pile the red can on the sponge"}
+{"index": 20854, "group": "give", "control": "chunk", "success": true, "text": "right hand, hand the red orb to the left manipulator."}
+{"index": 20854, "group": "give", "control": "goal", "success": false, "text": "right hand, hand the red orb to the left manipulator."}
+{"index": 20980, "group": "give", "control": "chunk", "success": false, "text": "Okay transfer the purple ball to the left robot please"}
+{"index": 20980, "group": "give", "control": "goal", "success": false, "text": "Okay transfer the purple ball to the left robot please"}

@@ -14,6 +14,14 @@ about 1.7 M parameters (**3.4 MB** as fp16) and runs in real time on a CPU. Ever
 generation, training, evaluation, export, live progress, simulation view and an interactive test
 console) runs locally from one website.
 
+| | |
+|---|---|
+| ![Pick and place](docs/images/task_place.gif) | ![Hand over](docs/images/task_give.gif) |
+| ![Two-arm pick](docs/images/task_dual_pick.gif) | ![Stack](docs/images/task_stack.gif) |
+
+*The deployed TinyVLA model in MuJoCo physics, driving the joints directly from its three camera images
+and the typed sentence (more in [Skills in action](#skills-in-action)).*
+
 ```
 ./so101.sh start        # web app on http://127.0.0.1:8101 (inside the resource-limited unit)
 ./so101.sh open         # open it in the browser, choose a preset, press "Start training"
@@ -65,6 +73,129 @@ training, all skills and everyday objects). Final physics evaluation, end-to-end
 | Unseen visual looks | 45 | 91.1 % | 79–96 % |
 
 Reaching-only tasks are solved at ~98 % (§6). Details by skill are in §6 and at the end of this file.
+
+## Skills in action
+
+Each clip is one episode of the deployed model on a new random scene, using the end-to-end joints
+read-out (the network's own joint commands, no hand-written controller). The scene is simulated with
+full physics at 10 Hz; the caption shows the typed instruction and the referee's verdict.
+
+| | |
+|---|---|
+| ![Reach an object](docs/images/task_obj_arm.gif) | ![Two arms, two goals](docs/images/task_dual.gif) |
+| ![Pick up](docs/images/task_pick.gif) | ![Push](docs/images/task_push.gif) |
+| ![Pick and place](docs/images/task_place.gif) | ![Stack](docs/images/task_stack.gif) |
+| ![Hand over](docs/images/task_give.gif) | ![Two-arm pick](docs/images/task_dual_pick.gif) |
+
+These are successful examples, chosen to show what each skill looks like. How often each skill succeeds
+is in [Results in graphs](#results-in-graphs). For instance, stacking succeeded only on the 7th scene
+tried for this clip. The same eight episodes as still frames, start → end:
+
+![Keyframes of each skill](docs/images/task_gallery.jpg)
+
+## How it works
+
+**1. What the robot sees.** Every 100 ms the policy gets three small camera images and the 12 joint
+angles. The overlays show where each arm's attention is (blue = left arm, orange = right arm); this is
+how the network finds "its" object in the picture.
+
+![The three policy cameras](docs/images/cameras.png)
+
+**2. The model (TinyVLA, 1.68 M parameters).**
+
+```mermaid
+flowchart LR
+    S["typed sentence"] --> TE["word embedding +<br/>2-layer transformer"]
+    TE --> Q["one query per arm<br/>(what should MY arm do)"]
+    G["global camera 128×96"] --> CNN
+    L["left wrist camera 64×64"] --> CNN
+    R["right wrist camera 64×64"] --> CNN
+    Q --> CNN["shared CNN,<br/>modulated by the sentence (FiLM)"]
+    CNN --> ATT["per-arm spatial attention<br/>(where is my target)"]
+    J["12 joint angles"] --> HEAD
+    ATT --> HEAD["per-arm MLP head"]
+    HEAD --> O1["10-step chunk of joint targets<br/>= end-to-end read-out"]
+    HEAD --> O2["intent + object / destination points<br/>= goal read-out → skill controller"]
+```
+
+**3. The training pipeline** (runs unattended from the web UI).
+
+```mermaid
+flowchart LR
+    A["random scene<br/>3–6 objects, random looks"] --> B["task sampler<br/>sentence + goal per arm"]
+    B --> C["scripted IK teacher<br/>expert demonstrations<br/>+ recovery noise (DART)"]
+    C --> D[("GPU replay buffer<br/>64K samples, 4 GB")]
+    D --> E["behaviour cloning<br/>TinyVLA"]
+    E --> F["DAgger: the model drives,<br/>the teacher labels every step"]
+    F --> D
+    E --> G["physics evaluation<br/>on fixed scenes"]
+    G -->|"better than the deployed model"| H["models/so101_tinyvla.safetensors"]
+    G -->|"below target"| E
+```
+
+## Results in graphs
+
+**Learning to reach (first research run).** The success rate starts at 0 % because the first
+checkpoint evaluated is the untrained network; it passes 80 % after ~7K iterations and is at 100 % from
+21.5K iterations on.
+
+![Reaching learning curve](docs/images/chart_learning_curve_reach.png)
+
+**Learning to manipulate ("train until better").** With pick, place, stack, push and hand-over added,
+the `improve` preset trained in 15K-iteration rounds. Run 1 rose from 30 % to 89 % in 12 hours; run 2
+continued from its best model and reached the 90 % target in round 10, which became the deployed model.
+
+![Round scores of both improve runs](docs/images/chart_improve_rounds.png)
+
+**Generalisation of the deployed model.** The final evaluation includes sentence forms, colour+object
+pairs and visual looks that were never used for training. Unseen sentence forms are the hardest
+(70–75 %).
+
+![Final evaluation by test suite](docs/images/chart_final_suites.png)
+
+**By skill.** A separate evaluation of the deployed model with more episodes per skill (both read-outs on
+the same new scenes):
+
+![Success by skill](docs/images/chart_skills.png)
+
+Reaching, going home and two-arm reaching are solved on every scene. Push (21/21), two-arm pick (20/21)
+and pick (19/21) are reliable with the end-to-end read-out. Place is at 76 %, hand-over at 67 % and
+**stack at 38 %, the weakest skill**: the brick usually ends a few centimetres off the base. The
+end-to-end joints read-out beats the goal read-out on every manipulation skill. (12 episodes per
+reaching type, 21 per manipulation skill, 186 scenes in total, none of them used for training. Small
+samples: 16/21 = 76 % has a 95 % interval of 55–89 %.)
+
+## The web UI
+
+Everything runs from one local page (`./so101.sh open`, http://127.0.0.1:8101).
+
+**Training pipeline.** Choose a preset and start training. The stage stepper, progress bar and tiles
+show the current stage, round, quick success check, iteration, speed and training time. For `improve`
+runs, the table lists every round's score; the best round is marked ★. *Save & pause*, *Continue* and
+*Finish now* control a running job.
+
+![Training pipeline panel](docs/images/ui_training_pipeline.png)
+
+**Live simulation and training progress.** Left: the MuJoCo scene (here executing *"put the yellow
+banana in the far left corner"* from the test console), the three policy cameras with each arm's
+attention, the attention on each word of the instruction, and each arm's predicted intent (the left
+arm is 100 % *place*, the right arm *hold*). Right: success rate, training and validation loss,
+next-action error and target-localisation error, updated live.
+
+![Live simulation and training progress](docs/images/ui_simulation_live.png)
+
+**Test console.** Type any instruction (or click a suggestion built from the objects on the table),
+choose the read-out or the scripted expert, and press *Run*. A referee reads the sentence independently
+and judges the result: here the banana ended 0.5 cm from the far-left corner and the idle right arm did
+not move.
+
+![Test console with a judged result](docs/images/ui_test_console.png)
+
+**Compute budget, model card and final evaluation.** Live GPU / RAM / CPU use against the enforced
+budget, simulation data statistics, the model card, and the final evaluation of the latest run by test
+suite and by instruction type.
+
+![Compute budget, model card and final evaluation](docs/images/ui_model_and_evaluation.png)
 
 ## Installation
 
@@ -421,6 +552,8 @@ runs/<run>/                   status, metrics, evals, rounds, log, checkpoints, 
 runs/<run>/best/  paused/     best round so far ("improve") / the model saved by Save & pause
 runs/<run>/replay/            the saved GPU replay buffer while a run is paused (deleted on Continue)
 models/                       exported best model (fp16 safetensors + model card, fp32 .pt)
+docs/images/                  README figures (task GIFs, charts, UI screenshots); docs/data/ = raw per-skill results
+scripts/docs/                 scripts that regenerate the README figures (see scripts/docs/README.md)
 ```
 
 Command line without the UI:
@@ -452,7 +585,7 @@ faster data, balanced mix). Round scores (0.7 × seen + 0.3 × new looks, both r
 | 4 | 60k | 52.7 % | 52 % | 54 % | within evaluation noise of round 3 (48 + 24 episodes then; now 96 + 48) |
 | 5 | 75k | 64.1 % | 66 % | 60 % | destination kept by the read-out: hand-over 50 %, push 71 %, pick 80 %, two-arm 71-75 % |
 
-That run was followed by `runs/20261202-151456_improve`, described below. The weakest family after round 5 was place: objects
+The run went on for 41 rounds (12 h time limit, 615K iterations) and reached its best score, **89.2 %**, in round 34 (see the round-score chart in [Results in graphs](#results-in-graphs)). It was followed by `runs/20261202-151456_improve`, described below. The weakest family after round 5 was place: objects
 end 2-4 cm from the spot, just around the 3 cm success radius. Diagnosis: the network knows *what* to do (intent ~99 % right, object size within 1.5 mm) but
 places objects ~2 cm off on fresh scenes (the goal read-out tolerates ~1 cm). Fresh-scene error falls
 round by round (validation object error 3.2 cm → 2.0 cm in rounds 2-3 after the approach samples were added).

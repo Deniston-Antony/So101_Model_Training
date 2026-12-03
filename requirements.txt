@@ -1,7 +1,7 @@
 # SO-101 Bimanual Language Lab - Python 3.13
 # PyTorch with CUDA: add  --extra-index-url https://download.pytorch.org/whl/cu128
 torch>=2.7
-mujoco>=3.5
+mujoco>=3.5,<3.6   # models were trained with MuJoCo 3.5
 numpy>=2.0
 fastapi>=0.135
 uvicorn>=0.41

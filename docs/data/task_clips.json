@@ -1,0 +1,66 @@
+[
+ {
+  "group": "obj_arm",
+  "text": "the left should go to the blue water bottle carefully",
+  "summary": "left: blue bottle; right: stay",
+  "success": true,
+  "tries": 1,
+  "steps": 7
+ },
+ {
+  "group": "place",
+  "text": "would you pick up the yellow apple then place it into the left edge of the table now!",
+  "summary": "left: yellow apple -> mid left; right: stay",
+  "success": true,
+  "tries": 1,
+  "steps": 94
+ },
+ {
+  "group": "stack",
+  "text": "Could you pile the yellow toy brick on the violet sponge straight away",
+  "summary": "left: stack yellow lego on purple sponge; right: stay",
+  "success": true,
+  "tries": 7,
+  "steps": 118
+ },
+ {
+  "group": "push",
+  "text": "Violet block nearer",
+  "summary": "left: push purple cube closer; right: stay",
+  "success": true,
+  "tries": 1,
+  "steps": 67
+ },
+ {
+  "group": "give",
+  "text": "Robot, move the orange piece from the arm on the right to the left gripper now",
+  "summary": "right: hand orange bottle over; left: receive orange bottle",
+  "success": true,
+  "tries": 2,
+  "steps": 171
+ },
+ {
+  "group": "dual_pick",
+  "text": "would you take the red drum with the left manipulator and the paper cup with the right side arm for me",
+  "summary": "left: pick up red cylinder; right: pick up purple cup",
+  "success": true,
+  "tries": 2,
+  "steps": 65
+ },
+ {
+  "group": "dual",
+  "text": "left arm towards the yellow lemon and right gripper to its rest position",
+  "summary": "left: yellow lemon; right: home",
+  "success": true,
+  "tries": 1,
+  "steps": 10
+ },
+ {
+  "group": "pick",
+  "text": "left hand lift green item",
+  "summary": "left: pick up green lego; right: stay",
+  "success": true,
+  "tries": 1,
+  "steps": 65
+ }
+]
